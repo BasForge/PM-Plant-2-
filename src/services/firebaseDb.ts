@@ -138,13 +138,25 @@ export function isQuotaExceededError(error: unknown): boolean {
   );
 }
 
-const QUOTA_STORAGE_KEY = 'firestore_quota_exceeded_date';
-const HASHES_STORAGE_KEY = 'maint_firestore_hashes';
+const LEGACY_QUOTA_STORAGE_KEY = 'firestore_quota_exceeded_date';
+const QUOTA_STORAGE_KEY = 'firestore_write_quota_exceeded_v2';
+const HASHES_STORAGE_KEY = 'maint_firestore_hashes_v2';
 
-// Memory and persistent state for quota exceeded
-let _isQuotaExceeded = false;
+// Memory and persistent state for real Firestore quota limits
+// Note: Read quota (50k units/day) and Write quota (40k units/day) are independent.
+// Never disable Firestore network on write quota so reads still recover all Cloud data!
+let _isWriteQuotaExceeded = false;
+let _isReadQuotaExceeded = false;
 
-// Check if quota was previously exceeded today from localStorage or sessionStorage
+// Clear legacy false-positive quota key (which previously locked out Cloud on 10s timeouts)
+try {
+  localStorage.removeItem(LEGACY_QUOTA_STORAGE_KEY);
+  sessionStorage.removeItem(LEGACY_QUOTA_STORAGE_KEY);
+} catch {
+  // Ignore storage errors
+}
+
+// Check if real write quota was previously exceeded today
 try {
   const today = new Date().toISOString().slice(0, 10);
   const savedQuotaDate =
@@ -153,14 +165,12 @@ try {
 
   if (savedQuotaDate) {
     if (savedQuotaDate === today) {
-      _isQuotaExceeded = true;
-      disableNetwork(firestore).catch(() => {});
-      console.info('Cloud Firestore network paused cleanly due to daily free quota limits (saved for today).');
+      _isWriteQuotaExceeded = true;
+      console.info('Cloud Firestore writes paused due to daily free write quota limit (reads remain enabled).');
     } else {
-      // New day: clear previously saved quota flag to allow retesting
       localStorage.removeItem(QUOTA_STORAGE_KEY);
       sessionStorage.removeItem(QUOTA_STORAGE_KEY);
-      _isQuotaExceeded = false;
+      _isWriteQuotaExceeded = false;
     }
   }
 } catch {
@@ -168,51 +178,62 @@ try {
 }
 
 export function isCloudQuotaExceeded(): boolean {
-  return _isQuotaExceeded;
+  return _isWriteQuotaExceeded;
 }
 
-export async function markCloudQuotaExceeded(): Promise<void> {
-  _isQuotaExceeded = true;
-  const today = new Date().toISOString().slice(0, 10);
-  try {
-    localStorage.setItem(QUOTA_STORAGE_KEY, today);
-    sessionStorage.setItem(QUOTA_STORAGE_KEY, today);
-  } catch {}
-  try {
-    await disableNetwork(firestore);
-    console.info('Cloud Firestore network paused cleanly due to daily free quota limits.');
-  } catch (err) {
-    // Already disabled or benign error
+export function isCloudReadQuotaExceeded(): boolean {
+  return _isReadQuotaExceeded;
+}
+
+export async function markCloudQuotaExceeded(scope: 'write' | 'read' | 'both' = 'write'): Promise<void> {
+  if (scope === 'write' || scope === 'both') {
+    _isWriteQuotaExceeded = true;
+    const today = new Date().toISOString().slice(0, 10);
+    try {
+      localStorage.setItem(QUOTA_STORAGE_KEY, today);
+      sessionStorage.setItem(QUOTA_STORAGE_KEY, today);
+    } catch {}
   }
+  if (scope === 'read' || scope === 'both') {
+    _isReadQuotaExceeded = true;
+  }
+  console.info(`Cloud Firestore ${scope} quota limit reached. Local Server mirror remains active.`);
 }
 
 if (typeof window !== 'undefined') {
   window.addEventListener('firestore-quota-exceeded', () => {
-    markCloudQuotaExceeded().catch(() => {});
+    markCloudQuotaExceeded('write').catch(() => {});
   });
 }
 
 export async function resetCloudQuotaStatus(): Promise<boolean> {
   try {
+    localStorage.removeItem(LEGACY_QUOTA_STORAGE_KEY);
+    sessionStorage.removeItem(LEGACY_QUOTA_STORAGE_KEY);
     localStorage.removeItem(QUOTA_STORAGE_KEY);
     sessionStorage.removeItem(QUOTA_STORAGE_KEY);
-    await enableNetwork(firestore);
-    // Ping to verify if quota is reset
+    try {
+      await enableNetwork(firestore);
+    } catch {
+      // Already enabled
+    }
+    // Ping to verify Cloud Firestore is reachable
     await getDoc(doc(firestore, 'meta', 'sync'));
-    _isQuotaExceeded = false;
+    _isWriteQuotaExceeded = false;
+    _isReadQuotaExceeded = false;
     return true;
   } catch (err) {
     if (isQuotaExceededError(err)) {
-      await markCloudQuotaExceeded();
+      await markCloudQuotaExceeded('both');
       return false;
     }
-    // If not a quota error (e.g. offline), re-enable succeeded
-    _isQuotaExceeded = false;
+    _isWriteQuotaExceeded = false;
+    _isReadQuotaExceeded = false;
     return true;
   }
 }
 
-// Entity-level diff cache loaded from localStorage to avoid uploading unchanged collections across reloads
+// Entity-level diff cache to avoid uploading unchanged collections (saves ~99% of write units)
 let lastSavedEntityHashes: Record<string, string> = {};
 try {
   const stored = localStorage.getItem(HASHES_STORAGE_KEY);
@@ -221,6 +242,93 @@ try {
   }
 } catch {
   lastSavedEntityHashes = {};
+}
+
+// Firestore hard document size limit is 1,048,576 bytes (1 MiB) including protobuf/field overhead.
+// Thai characters are 3 bytes in UTF-8, so we measure true UTF-8 bytes and chunk safely at 350 KB.
+const MAX_DOC_BYTES = 350 * 1024;
+const utf8Encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+const getUtf8Bytes = (str: string): number =>
+  utf8Encoder ? utf8Encoder.encode(str).length : str.length * 3;
+
+function buildEntityMap(cleanData: AppDatabaseState): Record<string, any> {
+  return {
+    machines: { list: cleanData.machines || [] },
+    technicians: { list: cleanData.technicians || [] },
+    employees: { list: cleanData.employees || [] },
+    pmPlans: { list: cleanData.pmPlans || [] },
+    schedules: { list: cleanData.schedules || [] },
+    improvements: { list: cleanData.improvements || [] },
+    setupLogs: { list: cleanData.setupLogs || [] },
+    leaves: { list: cleanData.leaves || [] },
+    spareParts: { list: cleanData.spareParts || [] },
+    stockTransactions: { list: cleanData.stockTransactions || [] },
+    cd5Projects: { list: cleanData.cd5Projects || [] },
+    users: { list: cleanData.users || [] },
+    workRequests: { list: cleanData.workRequests || [] },
+    workOrders: { list: cleanData.workOrders || [] },
+    repairs: { list: cleanData.repairs || [] },
+    levelingFootItems: { list: cleanData.levelingFootItems || [] },
+    iAssureItems: { list: cleanData.iAssureItems || [] },
+    knowledgeItems: { list: cleanData.knowledgeItems || [] },
+    settings: { data: cleanData.settings || {} }
+  };
+}
+
+function splitIntoChunks(list: any[]): any[][] {
+  const chunks: any[][] = [];
+  let curChunk: any[] = [];
+  let curBytes = 0;
+
+  for (const item of list) {
+    const itemBytes = getUtf8Bytes(JSON.stringify(item));
+    if (curChunk.length > 0 && curBytes + itemBytes > MAX_DOC_BYTES) {
+      chunks.push(curChunk);
+      curChunk = [item];
+      curBytes = itemBytes;
+    } else {
+      curChunk.push(item);
+      curBytes += itemBytes;
+    }
+  }
+  if (curChunk.length > 0) {
+    chunks.push(curChunk);
+  }
+  return chunks;
+}
+
+/**
+ * Seeds lastSavedEntityHashes from data freshly loaded from Cloud Firestore so
+ * subsequent single-item edits only upload the 1 changed catalog doc (saving ~99% write quota).
+ */
+function seedEntityHashesFromCloud(data: AppDatabaseState): void {
+  const cleanData = sanitizeForFirestore(data);
+  const entityMap = buildEntityMap(cleanData);
+  const nextHashes: Record<string, string> = {};
+
+  for (const [entityName, entityDoc] of Object.entries(entityMap)) {
+    const rawJson = JSON.stringify(entityDoc);
+    if (Array.isArray(entityDoc.list) && getUtf8Bytes(rawJson) > MAX_DOC_BYTES) {
+      const chunks = splitIntoChunks(entityDoc.list);
+      nextHashes[entityName] = JSON.stringify({
+        isChunked: true,
+        chunkCount: chunks.length,
+        totalItems: entityDoc.list.length
+      });
+      for (let i = 0; i < chunks.length; i++) {
+        nextHashes[`${entityName}_chunk_${i}`] = JSON.stringify({ list: chunks[i] });
+      }
+    } else {
+      nextHashes[entityName] = rawJson;
+    }
+  }
+
+  lastSavedEntityHashes = nextHashes;
+  try {
+    localStorage.setItem(HASHES_STORAGE_KEY, JSON.stringify(lastSavedEntityHashes));
+  } catch {
+    // Ignore localStorage quota errors
+  }
 }
 
 /**
@@ -251,10 +359,10 @@ async function loadCatalogList<T>(snap: DocumentSnapshot, entityName: string): P
 
 /**
  * Loads the complete database from Firebase Cloud Firestore.
- * Returns null if the database has not yet been initialized in Firebase or quota is exceeded.
+ * Returns null if the database has not yet been initialized in Firebase or read quota is exceeded.
  */
 export async function loadDatabaseFromFirebase(): Promise<AppDatabaseState | null> {
-  if (_isQuotaExceeded) {
+  if (_isReadQuotaExceeded) {
     return null;
   }
 
@@ -284,7 +392,8 @@ export async function loadDatabaseFromFirebase(): Promise<AppDatabaseState | nul
         repairsCatalogSnap,
         levelingFootSnap,
         stockTxSnap,
-        iAssureSnap
+        iAssureSnap,
+        knowledgeSnap
       ] = await Promise.all([
         getDoc(doc(firestore, 'catalog', 'technicians')),
         getDoc(doc(firestore, 'catalog', 'employees')),
@@ -302,7 +411,8 @@ export async function loadDatabaseFromFirebase(): Promise<AppDatabaseState | nul
         getDoc(doc(firestore, 'catalog', 'repairs')),
         getDoc(doc(firestore, 'catalog', 'levelingFootItems')),
         getDoc(doc(firestore, 'catalog', 'stockTransactions')),
-        getDoc(doc(firestore, 'catalog', 'iAssureItems'))
+        getDoc(doc(firestore, 'catalog', 'iAssureItems')),
+        getDoc(doc(firestore, 'catalog', 'knowledgeItems'))
       ]);
 
       let repairs: RepairLog[] = await loadCatalogList<RepairLog>(repairsCatalogSnap, 'repairs');
@@ -318,7 +428,7 @@ export async function loadDatabaseFromFirebase(): Promise<AppDatabaseState | nul
         }
       }
 
-      return {
+      const loadedState: AppDatabaseState = {
         machines: await loadCatalogList<Machine>(machSnap, 'machines'),
         technicians: await loadCatalogList<string>(techSnap, 'technicians'),
         employees: await loadCatalogList<Employee>(empSnap, 'employees'),
@@ -336,8 +446,13 @@ export async function loadDatabaseFromFirebase(): Promise<AppDatabaseState | nul
         workOrders: await loadCatalogList<WorkOrder>(workOrdersSnap, 'workOrders'),
         levelingFootItems: levelingFootSnap.exists() ? await loadCatalogList<LevelingFootItem>(levelingFootSnap, 'levelingFootItems') : undefined,
         iAssureItems: iAssureSnap.exists() ? await loadCatalogList<IAssureItem>(iAssureSnap, 'iAssureItems') : undefined,
+        knowledgeItems: knowledgeSnap.exists() ? await loadCatalogList<KnowledgeItem>(knowledgeSnap, 'knowledgeItems') : undefined,
         settings: settingSnap.exists() ? (settingSnap.data().data || {}) : {} as SystemSettings,
       };
+
+      // Seed diff hashes immediately so we never re-upload unchanged collections!
+      seedEntityHashesFromCloud(loadedState);
+      return loadedState;
     }
 
     // 2. Legacy fallback for single doc if it was small and exists
@@ -345,7 +460,7 @@ export async function loadDatabaseFromFirebase(): Promise<AppDatabaseState | nul
     if (factorySnap.exists()) {
       const data = factorySnap.data() as AppDatabaseState;
       if (data && data.machines && data.machines.length > 0) {
-        return {
+        const legacyState: AppDatabaseState = {
           machines: data.machines || [],
           technicians: data.technicians || [],
           employees: data.employees || [],
@@ -360,6 +475,8 @@ export async function loadDatabaseFromFirebase(): Promise<AppDatabaseState | nul
           users: data.users || [],
           settings: data.settings || {} as SystemSettings,
         };
+        seedEntityHashesFromCloud(legacyState);
+        return legacyState;
       }
     }
 
@@ -370,8 +487,8 @@ export async function loadDatabaseFromFirebase(): Promise<AppDatabaseState | nul
     return null;
   } catch (error) {
     if (isQuotaExceededError(error)) {
-      console.warn('Cloud Firestore quota reached during load. Falling back to local server storage.');
-      await markCloudQuotaExceeded();
+      console.warn('Cloud Firestore read quota reached during load. Falling back to local mirror.');
+      await markCloudQuotaExceeded('read');
       return null;
     }
     console.error('Error loading data from Cloud Firestore:', error);
@@ -406,138 +523,159 @@ export function sanitizeForFirestore<T>(data: T): T {
 
 /**
  * Saves datasets to Cloud Firestore partitioned by entity catalog using differential writes.
- * Only entities that actually changed are written, saving massive quota.
- * Repairs are saved in catalog/repairs instead of 100+ individual documents.
+ * Only entities that actually changed are written, committed in small size-capped batches
+ * so large datasets never time out or waste Firestore write units.
  */
 export async function saveDatabaseToFirebase(data: AppDatabaseState): Promise<void> {
-  if (_isQuotaExceeded) {
+  if (_isWriteQuotaExceeded) {
     return;
   }
 
   try {
     // Sanitize all datasets to remove any undefined fields before writing to Firestore
     const cleanData = sanitizeForFirestore(data);
+    const entityMap = buildEntityMap(cleanData);
 
-    const entityMap: Record<string, any> = {
-      machines: { list: cleanData.machines || [] },
-      technicians: { list: cleanData.technicians || [] },
-      employees: { list: cleanData.employees || [] },
-      pmPlans: { list: cleanData.pmPlans || [] },
-      schedules: { list: cleanData.schedules || [] },
-      improvements: { list: cleanData.improvements || [] },
-      setupLogs: { list: cleanData.setupLogs || [] },
-      leaves: { list: cleanData.leaves || [] },
-      spareParts: { list: cleanData.spareParts || [] },
-      stockTransactions: { list: cleanData.stockTransactions || [] },
-      cd5Projects: { list: cleanData.cd5Projects || [] },
-      users: { list: cleanData.users || [] },
-      workRequests: { list: cleanData.workRequests || [] },
-      workOrders: { list: cleanData.workOrders || [] },
-      repairs: { list: cleanData.repairs || [] },
-      levelingFootItems: { list: cleanData.levelingFootItems || [] },
-      iAssureItems: { list: cleanData.iAssureItems || [] },
-      settings: { data: cleanData.settings || {} }
-    };
+    type PendingOp =
+      | { kind: 'set'; key: string; docPayload: any; hash: string; bytes: number }
+      | { kind: 'delete'; key: string; bytes: number };
 
-    const catalogBatch = writeBatch(firestore);
-    let dirtyCount = 0;
-    // Firestore hard document size limit is 1,048,576 bytes (1 MiB).
-    // We chunk any list collection when its serialized representation exceeds 550 KB.
-    const MAX_DOC_BYTES = 550 * 1024;
+    const pendingOps: PendingOp[] = [];
 
     for (const [entityName, entityDoc] of Object.entries(entityMap)) {
-      if (Array.isArray(entityDoc.list) && JSON.stringify(entityDoc).length > MAX_DOC_BYTES) {
-        // 1. Chunk array into sub-batches that each fit safely under 550 KB
-        const chunks: any[][] = [];
-        let curChunk: any[] = [];
-        let curBytes = 0;
+      const rawJson = JSON.stringify(entityDoc);
+      const rawBytes = getUtf8Bytes(rawJson);
 
-        for (const item of entityDoc.list) {
-          const itemBytes = JSON.stringify(item).length;
-          if (curChunk.length > 0 && curBytes + itemBytes > MAX_DOC_BYTES) {
-            chunks.push(curChunk);
-            curChunk = [item];
-            curBytes = itemBytes;
-          } else {
-            curChunk.push(item);
-            curBytes += itemBytes;
-          }
-        }
-        if (curChunk.length > 0) {
-          chunks.push(curChunk);
-        }
+      if (Array.isArray(entityDoc.list) && rawBytes > MAX_DOC_BYTES) {
+        const chunks = splitIntoChunks(entityDoc.list);
 
-        // Master index document
-        const masterDoc = {
+        // Deterministic master index hash (no timestamp!) so unchanged chunked lists never rewrite
+        const masterSignature = {
           isChunked: true,
           chunkCount: chunks.length,
-          totalItems: entityDoc.list.length,
-          updatedAt: new Date().toISOString()
+          totalItems: entityDoc.list.length
         };
-        const masterHash = JSON.stringify(masterDoc);
+        const masterHash = JSON.stringify(masterSignature);
         if (lastSavedEntityHashes[entityName] !== masterHash) {
-          catalogBatch.set(doc(firestore, 'catalog', entityName), masterDoc);
-          lastSavedEntityHashes[entityName] = masterHash;
-          dirtyCount++;
+          pendingOps.push({
+            kind: 'set',
+            key: entityName,
+            docPayload: { ...masterSignature, updatedAt: new Date().toISOString() },
+            hash: masterHash,
+            bytes: getUtf8Bytes(masterHash)
+          });
         }
 
-        // Write each chunk
         for (let i = 0; i < chunks.length; i++) {
           const chunkKey = `${entityName}_chunk_${i}`;
           const chunkDoc = { list: chunks[i] };
           const chunkHash = JSON.stringify(chunkDoc);
           if (lastSavedEntityHashes[chunkKey] !== chunkHash) {
-            catalogBatch.set(doc(firestore, 'catalog', chunkKey), chunkDoc);
-            lastSavedEntityHashes[chunkKey] = chunkHash;
-            dirtyCount++;
+            pendingOps.push({
+              kind: 'set',
+              key: chunkKey,
+              docPayload: chunkDoc,
+              hash: chunkHash,
+              bytes: getUtf8Bytes(chunkHash)
+            });
           }
         }
 
         // Clean up any surplus old chunks if chunk count decreased
         let surplusIdx = chunks.length;
         while (lastSavedEntityHashes[`${entityName}_chunk_${surplusIdx}`] !== undefined) {
-          const surplusKey = `${entityName}_chunk_${surplusIdx}`;
-          catalogBatch.delete(doc(firestore, 'catalog', surplusKey));
-          delete lastSavedEntityHashes[surplusKey];
-          dirtyCount++;
+          pendingOps.push({
+            kind: 'delete',
+            key: `${entityName}_chunk_${surplusIdx}`,
+            bytes: 128
+          });
           surplusIdx++;
         }
       } else {
-        // Standard non-chunked document
-        const jsonHash = JSON.stringify(entityDoc);
-        if (lastSavedEntityHashes[entityName] !== jsonHash) {
-          catalogBatch.set(doc(firestore, 'catalog', entityName), entityDoc);
-          lastSavedEntityHashes[entityName] = jsonHash;
-          dirtyCount++;
+        if (lastSavedEntityHashes[entityName] !== rawJson) {
+          pendingOps.push({
+            kind: 'set',
+            key: entityName,
+            docPayload: entityDoc,
+            hash: rawJson,
+            bytes: rawBytes
+          });
         }
 
         // Clean up any surplus old chunks if entity was previously chunked
         let surplusIdx = 0;
         while (lastSavedEntityHashes[`${entityName}_chunk_${surplusIdx}`] !== undefined) {
-          const surplusKey = `${entityName}_chunk_${surplusIdx}`;
-          catalogBatch.delete(doc(firestore, 'catalog', surplusKey));
-          delete lastSavedEntityHashes[surplusKey];
-          dirtyCount++;
+          pendingOps.push({
+            kind: 'delete',
+            key: `${entityName}_chunk_${surplusIdx}`,
+            bytes: 128
+          });
           surplusIdx++;
         }
       }
     }
 
-    // Only commit writes if there are actual entity changes
-    if (dirtyCount > 0) {
-      catalogBatch.set(doc(firestore, 'meta', 'sync'), {
-        lastUpdated: serverTimestamp(),
-        isoUpdated: new Date().toISOString(),
-        updatedBy: CLIENT_ID,
-        version: 3
-      });
+    if (pendingOps.length === 0) {
+      return;
+    }
+
+    // Group pending operations into small batches (max ~380 KB per commit) to prevent timeouts
+    const MAX_BATCH_BYTES = 380 * 1024;
+    const opBatches: PendingOp[][] = [];
+    let currentBatch: PendingOp[] = [];
+    let currentBatchBytes = 0;
+
+    for (const op of pendingOps) {
+      if (currentBatch.length > 0 && currentBatchBytes + op.bytes > MAX_BATCH_BYTES) {
+        opBatches.push(currentBatch);
+        currentBatch = [op];
+        currentBatchBytes = op.bytes;
+      } else {
+        currentBatch.push(op);
+        currentBatchBytes += op.bytes;
+      }
+    }
+    if (currentBatch.length > 0) {
+      opBatches.push(currentBatch);
+    }
+
+    for (let bIdx = 0; bIdx < opBatches.length; bIdx++) {
+      const ops = opBatches[bIdx];
+      const batch = writeBatch(firestore);
+      for (const op of ops) {
+        const ref = doc(firestore, 'catalog', op.key);
+        if (op.kind === 'set') {
+          batch.set(ref, op.docPayload);
+        } else {
+          batch.delete(ref);
+        }
+      }
+
+      // Update meta/sync on the final batch so other tabs reload once all chunks are committed
+      if (bIdx === opBatches.length - 1) {
+        batch.set(doc(firestore, 'meta', 'sync'), {
+          lastUpdated: serverTimestamp(),
+          isoUpdated: new Date().toISOString(),
+          updatedBy: CLIENT_ID,
+          version: 3
+        });
+      }
 
       await Promise.race([
-        catalogBatch.commit(),
+        batch.commit(),
         new Promise((_, reject) =>
-          setTimeout(() => reject(new Error('Cloud Firestore commit timed out')), 10000)
+          setTimeout(() => reject(new Error('Cloud Firestore commit timed out')), 30000)
         )
       ]);
+
+      // Record committed hashes immediately after each successful batch
+      for (const op of ops) {
+        if (op.kind === 'set') {
+          lastSavedEntityHashes[op.key] = op.hash;
+        } else {
+          delete lastSavedEntityHashes[op.key];
+        }
+      }
       try {
         localStorage.setItem(HASHES_STORAGE_KEY, JSON.stringify(lastSavedEntityHashes));
       } catch {
@@ -545,12 +683,13 @@ export async function saveDatabaseToFirebase(data: AppDatabaseState): Promise<vo
       }
     }
   } catch (error) {
-    if (isQuotaExceededError(error) || String(error).toLowerCase().includes('timed out')) {
-      console.warn('Cloud Firestore write quota reached or timed out. Gracefully pausing cloud writes for today.');
-      await markCloudQuotaExceeded();
+    if (isQuotaExceededError(error)) {
+      console.warn('Cloud Firestore write quota reached. Pausing cloud writes while keeping reads & local mirror active.');
+      await markCloudQuotaExceeded('write');
       return;
     }
-    console.error('Error saving database to Cloud Firestore:', error);
+    // Do NOT mark quota exceeded on transient timeouts or offline errors!
+    console.warn('Cloud Firestore save warning (will retry on next edit/sync):', error);
     throw error;
   }
 }
@@ -559,7 +698,7 @@ export async function saveDatabaseToFirebase(data: AppDatabaseState): Promise<vo
  * Saves or updates a single repair log directly to Firestore
  */
 export async function saveSingleRepairToFirebase(repair: RepairLog): Promise<void> {
-  if (_isQuotaExceeded) {
+  if (_isWriteQuotaExceeded) {
     return;
   }
   try {
@@ -572,7 +711,7 @@ export async function saveSingleRepairToFirebase(repair: RepairLog): Promise<voi
     }, { merge: true });
   } catch (error) {
     if (isQuotaExceededError(error)) {
-      await markCloudQuotaExceeded();
+      await markCloudQuotaExceeded('write');
       return;
     }
     console.error('Error saving single repair to Firestore:', error);
@@ -584,7 +723,7 @@ export async function saveSingleRepairToFirebase(repair: RepairLog): Promise<voi
  * Deletes a single repair log from Firestore
  */
 export async function deleteSingleRepairFromFirebase(repairId: string): Promise<void> {
-  if (_isQuotaExceeded) {
+  if (_isWriteQuotaExceeded) {
     return;
   }
   try {
@@ -597,7 +736,7 @@ export async function deleteSingleRepairFromFirebase(repairId: string): Promise<
     }, { merge: true });
   } catch (error) {
     if (isQuotaExceededError(error)) {
-      await markCloudQuotaExceeded();
+      await markCloudQuotaExceeded('write');
       return;
     }
     console.error('Error deleting repair from Firestore:', error);
@@ -611,7 +750,7 @@ export async function deleteSingleRepairFromFirebase(repairId: string): Promise<
 export function subscribeToFirebaseSync(
   onRemoteUpdate: () => void
 ): () => void {
-  if (_isQuotaExceeded) {
+  if (_isReadQuotaExceeded) {
     return () => {};
   }
 
@@ -635,18 +774,18 @@ export function subscribeToFirebaseSync(
       if (debounceTimer) clearTimeout(debounceTimer);
       debounceTimer = setTimeout(() => {
         onRemoteUpdate();
-      }, 400);
+      }, 600);
     }, (err) => {
       if (isQuotaExceededError(err)) {
         console.warn('Firebase sync listener paused due to quota limit.');
-        markCloudQuotaExceeded();
+        markCloudQuotaExceeded('read');
       } else {
         console.warn('Firebase sync listener warning:', err);
       }
     });
   } catch (err) {
     if (isQuotaExceededError(err)) {
-      markCloudQuotaExceeded();
+      markCloudQuotaExceeded('read');
     }
     return () => {};
   }

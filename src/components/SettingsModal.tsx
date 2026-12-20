@@ -849,9 +849,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ onClose }) => {
                         <p className="font-bold text-amber-300 text-sm">
                           แจ้งเตือน: โควตาเขียนข้อมูลฟรีรายวันของ Firebase เต็ม (Quota limit exceeded)
                         </p>
-                        <p className="text-slate-350 leading-relaxed">
-                          แพ็กเกจฟรีของ Google Cloud Firestore (Free Spark Tier) จำกัดจำนวนการเขียน 20,000 รายการต่อวัน 
-                          ขณะนี้ระบบได้สลับไปใช้ <strong className="text-emerald-300">ฐานข้อมูลในเครื่องและ Local Express Server (db.json)</strong> โดยอัตโนมัติ ทำให้ท่านสามารถเพิ่ม/แก้ไข/ลบงานซ่อม, ตาราง PM, เบิกอะไหล่ และใช้งานได้ตามปกติ 100% ข้อมูลไม่มีสูญหาย
+                        <p className="text-slate-300 leading-relaxed">
+                          แพ็กเกจฟรีของ Google Cloud Firestore (Enterprise Free Spark Tier) จำกัดโควตา <strong>50,000 read units</strong> และ <strong>40,000 write units</strong> ต่อวัน (รีเซ็ตอัตโนมัติเวลาเที่ยงคืน Pacific / 14:00–15:00 น. ตามเวลาไทย)
+                          ข้อมูลที่เคยบันทึกบนคลาวด์ยังอยู่ครบปลอดภัย สามารถกดปุ่ม <strong>ทดสอบโควตาใหม่</strong> เพื่อดึงข้อมูลจากคลาวด์ หรืออัปเกรดแพ็กเกจได้จากลิงก์ด้านล่าง
                         </p>
                       </div>
                     </div>

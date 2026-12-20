@@ -4,8 +4,8 @@ import {
   RepairLog, ImprovementProject, SystemSettings, ScheduleItem, SetupLog, Employee,
   TechnicianLeave, SparePart, StockTransaction, CD5Project, UserAccount, UserRole,
   WorkRequest, EngineeringResponse, WorkRequestStatus,
-  WorkOrder, KaizenNavigationFilter, WorkOrderFailureCode, UsedPartItem,
-  detectStoppageType
+  WorkOrder, WorkOrderPartRequirement, KaizenNavigationFilter, WorkOrderFailureCode, UsedPartItem,
+  StoppageType, detectStoppageType
 } from '../types';
 import { 
   PRELOADED_MACHINES, PRELOADED_TECHNICIANS, PRELOADED_PM_PLANS, 
@@ -22,6 +22,12 @@ import { LevelingFootItem } from '../types/levelingFoot';
 import { PRELOADED_LEVELING_FOOT_ITEMS } from '../data/preloadedLevelingFoot';
 import { IAssureItem } from '../types/iAssure';
 import { PRELOADED_IASSURE_ITEMS } from '../data/preloadedIAssure';
+import {
+  PM_PLAN_2569_STORAGE_KEY,
+  PRELOADED_PM_PLANS_2569,
+  PRELOADED_SCHEDULES_2569,
+  applyPm2569ToMachines
+} from '../data/pmPlan2569';
 import { 
   loadDatabaseFromFirebase, 
   saveDatabaseToFirebase, 
@@ -29,6 +35,7 @@ import {
   FirebaseSyncStatus,
   AppDatabaseState,
   isCloudQuotaExceeded,
+  isCloudReadQuotaExceeded,
   markCloudQuotaExceeded,
   resetCloudQuotaStatus,
   isQuotaExceededError
@@ -98,6 +105,7 @@ export interface AppContextType {
   deleteKnowledgeItem: (id: string) => void;
   addWorkOrder: (wo: Omit<WorkOrder, 'id' | 'createdAt'>) => WorkOrder;
   updateWorkOrder: (id: string, updates: Partial<WorkOrder>) => void;
+  updateWorkOrderParts: (id: string, updatedParts: UsedPartItem[]) => void;
   deleteWorkOrder: (id: string) => void;
   deleteRepair: (id: string, deleteLinkedWO?: boolean) => void;
   deleteRepairsBatch: (ids: string[], deleteLinkedWO?: boolean) => void;
@@ -467,6 +475,46 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   };
 
+  // Ensure any repair record linked to a PM-originated Work Order is classified as SHUTDOWN (หยุดตามแผน)
+  const normalizePmRepairsToShutdown = (
+    reps: RepairLog[],
+    wos: WorkOrder[] | undefined | null
+  ): { repairs: RepairLog[]; changed: boolean } => {
+    if (!Array.isArray(reps) || reps.length === 0 || !Array.isArray(wos) || wos.length === 0) {
+      return { repairs: reps, changed: false };
+    }
+    const pmWoKeys = new Set<string>();
+    for (const wo of wos) {
+      if (wo && wo.sourceType === 'PM') {
+        if (wo.id) {
+          pmWoKeys.add(wo.id);
+          pmWoKeys.add(`REP-${wo.id}`);
+        }
+        if (wo.workOrderNo) {
+          pmWoKeys.add(wo.workOrderNo);
+          pmWoKeys.add(`REP-${wo.workOrderNo}`);
+        }
+      }
+    }
+    if (pmWoKeys.size === 0) {
+      return { repairs: reps, changed: false };
+    }
+    let changed = false;
+    const normalized = reps.map(r => {
+      const isFromPmWo = Boolean(
+        (r.workOrderId && pmWoKeys.has(r.workOrderId)) ||
+        (r.workOrderNo && pmWoKeys.has(r.workOrderNo)) ||
+        (r.id && pmWoKeys.has(r.id))
+      );
+      if (isFromPmWo && r.stoppageType !== 'SHUTDOWN') {
+        changed = true;
+        return { ...r, stoppageType: 'SHUTDOWN' as StoppageType };
+      }
+      return r;
+    });
+    return { repairs: normalized, changed };
+  };
+
   // Helper to ensure schedules only use plant technicians
   const sanitizeSchedules = (scheds: any[] | undefined | null): ScheduleItem[] => {
     if (!Array.isArray(scheds) || scheds.length === 0) {
@@ -572,50 +620,121 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return JSON.stringify(normalized);
   };
 
+  // One-time migration to apply 2026 (2569) PM Master Plan (F-QMS-011/02) onto existing persisted state
+  const applyPm2569MigrationIfNeeded = (
+    rawMachines: Machine[],
+    rawPlans: PMPlan[] | undefined,
+    rawSchedules: ScheduleItem[] | undefined,
+    rawTechs: string[] | undefined
+  ): {
+    machines: Machine[];
+    pmPlans: PMPlan[];
+    schedules: ScheduleItem[];
+    technicians: string[];
+    migrated: boolean;
+  } => {
+    const alreadyHas2569Plans =
+      Array.isArray(rawPlans) && rawPlans.filter((p) => p && typeof p.id === 'string' && p.id.startsWith('pm2569-')).length >= 150;
+    const alreadyHas2569Schedules =
+      Array.isArray(rawSchedules) && rawSchedules.filter((s) => s && typeof s.id === 'string' && s.id.startsWith('sched-pm2569-')).length >= 1500;
+    const localFlagDone =
+      typeof window !== 'undefined' && localStorage.getItem(PM_PLAN_2569_STORAGE_KEY) === 'done';
+
+    const baseTechs = rawTechs && rawTechs.length > 0 ? rawTechs : PRELOADED_TECHNICIANS;
+    const ensuredTechs = Array.from(new Set(['สุวิทย์', 'ทนิด', ...baseTechs]));
+
+    if ((!alreadyHas2569Plans || !alreadyHas2569Schedules) && !localFlagDone) {
+      const updatedMachines = applyPm2569ToMachines(rawMachines);
+      const nonPmSchedules = Array.isArray(rawSchedules)
+        ? rawSchedules.filter((s) => s && s.type !== 'PM')
+        : [];
+      const updatedSchedules: ScheduleItem[] = [...PRELOADED_SCHEDULES_2569, ...nonPmSchedules];
+      try {
+        localStorage.setItem(PM_PLAN_2569_STORAGE_KEY, 'done');
+      } catch {
+        // ignore storage errors
+      }
+      return {
+        machines: updatedMachines,
+        pmPlans: PRELOADED_PM_PLANS_2569,
+        schedules: updatedSchedules,
+        technicians: ensuredTechs,
+        migrated: true
+      };
+    }
+
+    return {
+      machines: rawMachines,
+      pmPlans: Array.isArray(rawPlans) && rawPlans.length > 0 ? rawPlans : PRELOADED_PM_PLANS,
+      schedules: Array.isArray(rawSchedules) ? rawSchedules : PRELOADED_SCHEDULES,
+      technicians: ensuredTechs,
+      migrated: false
+    };
+  };
+
   // Load from Firebase Cloud Firestore or fall back to Server / LocalStorage / preloads
   useEffect(() => {
     const initDb = async () => {
       let loadedFromCloud = false;
+      let cloudLoadFailed = false;
 
-      // 1. Check if Cloud Firestore quota is already marked as exceeded
-      if (isCloudQuotaExceeded()) {
-        setFirebaseStatus('quota-exceeded');
-      } else {
-        // Try loading from Firebase Cloud Firestore first
+      // 1. Always try loading from Cloud Firestore first unless READ quota itself is exceeded
+      // (Even if daily write quota was reached, Cloud reads remain available to protect user data!)
+      if (!isCloudReadQuotaExceeded()) {
         try {
           setFirebaseStatus('syncing');
           const cloudData = await loadDatabaseFromFirebase();
           if (cloudData && cloudData.machines && cloudData.machines.length > 0) {
-            setMachines(sanitizeMachines(cloudData.machines));
-            setTechnicians(cloudData.technicians && cloudData.technicians.length > 0 ? cloudData.technicians : PRELOADED_TECHNICIANS);
-            setEmployees(cloudData.employees || []);
-            setPmPlans(cloudData.pmPlans || PRELOADED_PM_PLANS);
-            setSchedules(cloudData.schedules || PRELOADED_SCHEDULES);
-            setRepairs(sanitizeRepairs(cloudData.repairs));
-            setImprovements(cloudData.improvements || PRELOADED_IMPROVEMENTS);
-            setSetupLogs(cloudData.setupLogs || PRELOADED_SETUPS);
-            setSpareParts(cloudData.spareParts || PRELOADED_SPARE_PARTS);
-            setStockTransactions(cloudData.stockTransactions || []);
-            setLeaves(cloudData.leaves || []);
-            setCd5Projects(cloudData.cd5Projects && cloudData.cd5Projects.length > 0 ? cloudData.cd5Projects : PRELOADED_CD5_PROJECTS);
-            setWorkRequests(sanitizeWorkRequests(cloudData.workRequests && cloudData.workRequests.length > 0 ? cloudData.workRequests : PRELOADED_WORK_REQUESTS));
-            setWorkOrders(cloudData.workOrders && cloudData.workOrders.length > 0 ? cloudData.workOrders : PRELOADED_WORK_ORDERS);
-            setLevelingFootItems(
-              cloudData.levelingFootItems && cloudData.levelingFootItems.length > 0
-                ? cloudData.levelingFootItems
-                : PRELOADED_LEVELING_FOOT_ITEMS
+            const pm2569 = applyPm2569MigrationIfNeeded(
+              sanitizeMachines(cloudData.machines),
+              cloudData.pmPlans,
+              cloudData.schedules,
+              cloudData.technicians
             );
-            setIAssureItems(
-              cloudData.iAssureItems && cloudData.iAssureItems.length > 0
-                ? cloudData.iAssureItems
-                : PRELOADED_IASSURE_ITEMS
-            );
-            if (cloudData.knowledgeItems && cloudData.knowledgeItems.length > 0) {
-              setKnowledgeItems(cloudData.knowledgeItems);
-            }
+            const resolvedWorkOrders = cloudData.workOrders && cloudData.workOrders.length > 0 ? cloudData.workOrders : PRELOADED_WORK_ORDERS;
+            const pmRepairNorm = normalizePmRepairsToShutdown(sanitizeRepairs(cloudData.repairs), resolvedWorkOrders);
+            const resolvedRepairs = pmRepairNorm.repairs;
+            const resolvedImprovements = cloudData.improvements || PRELOADED_IMPROVEMENTS;
+            const resolvedSetups: SetupLog[] = (cloudData.setupLogs || PRELOADED_SETUPS) as SetupLog[];
+            const resolvedParts = cloudData.spareParts || PRELOADED_SPARE_PARTS;
+            const resolvedStockTx = cloudData.stockTransactions || [];
+            const resolvedLeaves = cloudData.leaves || [];
+            const resolvedCd5 = cloudData.cd5Projects && cloudData.cd5Projects.length > 0 ? cloudData.cd5Projects : PRELOADED_CD5_PROJECTS;
+            const resolvedRequests = sanitizeWorkRequests(cloudData.workRequests && cloudData.workRequests.length > 0 ? cloudData.workRequests : PRELOADED_WORK_REQUESTS);
+            const resolvedLF = cloudData.levelingFootItems && cloudData.levelingFootItems.length > 0
+              ? cloudData.levelingFootItems
+              : PRELOADED_LEVELING_FOOT_ITEMS;
+            const resolvedIAssure = cloudData.iAssureItems && cloudData.iAssureItems.length > 0
+              ? cloudData.iAssureItems
+              : PRELOADED_IASSURE_ITEMS;
+            const resolvedKnowledge = cloudData.knowledgeItems && cloudData.knowledgeItems.length > 0
+              ? cloudData.knowledgeItems
+              : knowledgeItems;
             const userList = ensureAllDefaultUsers(cloudData.users);
+            const resolvedSettings = cloudData.settings && Object.keys(cloudData.settings).length > 0
+              ? cloudData.settings
+              : settings;
+
+            setMachines(pm2569.machines);
+            setTechnicians(pm2569.technicians);
+            setEmployees(cloudData.employees || []);
+            setPmPlans(pm2569.pmPlans);
+            setSchedules(pm2569.schedules);
+            setRepairs(resolvedRepairs);
+            setImprovements(resolvedImprovements);
+            setSetupLogs(resolvedSetups);
+            setSpareParts(resolvedParts);
+            setStockTransactions(resolvedStockTx);
+            setLeaves(resolvedLeaves);
+            setCd5Projects(resolvedCd5);
+            setWorkRequests(resolvedRequests);
+            setWorkOrders(resolvedWorkOrders);
+            setLevelingFootItems(resolvedLF);
+            setIAssureItems(resolvedIAssure);
+            setKnowledgeItems(resolvedKnowledge);
             setUsers(userList);
-            
+            setSettings(resolvedSettings);
+
             // Check saved session
             const storedUserId = localStorage.getItem('foodfab_current_user_id');
             if (storedUserId) {
@@ -623,42 +742,83 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               if (matched) setCurrentUser(matched);
             }
 
-            if (cloudData.settings && Object.keys(cloudData.settings).length > 0) {
-              setSettings(cloudData.settings);
-            }
+            // Mirror authoritative Cloud data to Local Server (/api/db) so local backup never goes stale!
+            const mirrorPayload: AppDatabaseState = {
+              machines: pm2569.machines,
+              technicians: pm2569.technicians,
+              employees: cloudData.employees || [],
+              pmPlans: pm2569.pmPlans,
+              schedules: pm2569.schedules,
+              repairs: resolvedRepairs,
+              improvements: resolvedImprovements,
+              setupLogs: resolvedSetups,
+              spareParts: resolvedParts,
+              stockTransactions: resolvedStockTx,
+              leaves: resolvedLeaves,
+              cd5Projects: resolvedCd5,
+              workRequests: resolvedRequests,
+              workOrders: resolvedWorkOrders,
+              levelingFootItems: resolvedLF,
+              iAssureItems: resolvedIAssure,
+              knowledgeItems: resolvedKnowledge,
+              users: userList,
+              settings: resolvedSettings
+            };
+            fetch('/api/db', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(mirrorPayload)
+            }).catch(() => {});
 
-            lastSavedJsonRef.current = serializeDbState(cloudData);
-            setFirebaseStatus('connected');
+            lastSavedJsonRef.current = (pm2569.migrated || pmRepairNorm.changed) ? '' : serializeDbState(mirrorPayload);
+            setFirebaseStatus(isCloudQuotaExceeded() ? 'quota-exceeded' : 'connected');
             setLastFirebaseSync(new Date().toLocaleTimeString('th-TH'));
             setIsLoaded(true);
             loadedFromCloud = true;
             return;
           }
         } catch (cloudErr) {
+          cloudLoadFailed = true;
           if (isQuotaExceededError(cloudErr)) {
-            await markCloudQuotaExceeded();
+            await markCloudQuotaExceeded('read');
             setFirebaseStatus('quota-exceeded');
           } else {
             console.warn("Cloud Firestore initial load note:", cloudErr);
+            setFirebaseStatus('offline');
           }
         }
+      } else {
+        cloudLoadFailed = true;
+        setFirebaseStatus('quota-exceeded');
       }
 
       // 2. Fallback: Load from Server or LocalStorage/preloads
       let resolvedData: AppDatabaseState | null = null;
+      let fallbackMigrated = false;
       try {
         const response = await fetch("/api/db");
         if (response.ok) {
           const serverData = await response.json();
           if (serverData && serverData.machines) {
-            const machs = (!serverData.machines || serverData.machines.length === 0)
+            const rawMachs = (!serverData.machines || serverData.machines.length === 0)
               ? sanitizeMachines(PRELOADED_MACHINES)
               : sanitizeMachines(serverData.machines);
-            const techs = serverData.technicians || PRELOADED_TECHNICIANS;
+            const pm2569Server = applyPm2569MigrationIfNeeded(
+              rawMachs,
+              serverData.pmPlans,
+              serverData.schedules,
+              serverData.technicians
+            );
+            if (pm2569Server.migrated) fallbackMigrated = true;
+            const machs = pm2569Server.machines;
+            const techs = pm2569Server.technicians;
             const emps = serverData.employees || [];
-            const plans = serverData.pmPlans || PRELOADED_PM_PLANS;
-            const scheds = serverData.schedules || PRELOADED_SCHEDULES;
-            const reps = sanitizeRepairs(serverData.repairs);
+            const plans = pm2569Server.pmPlans;
+            const scheds = pm2569Server.schedules;
+            const wos = serverData.workOrders || PRELOADED_WORK_ORDERS;
+            const pmRepairNormServer = normalizePmRepairsToShutdown(sanitizeRepairs(serverData.repairs), wos);
+            if (pmRepairNormServer.changed) fallbackMigrated = true;
+            const reps = pmRepairNormServer.repairs;
             const imps = serverData.improvements || PRELOADED_IMPROVEMENTS;
             const setups = serverData.setupLogs || PRELOADED_SETUPS;
             const parts = serverData.spareParts || PRELOADED_SPARE_PARTS;
@@ -666,7 +826,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             const lvs = serverData.leaves || [];
             const cd5 = serverData.cd5Projects || PRELOADED_CD5_PROJECTS;
             const reqs = sanitizeWorkRequests(serverData.workRequests || PRELOADED_WORK_REQUESTS);
-            const wos = serverData.workOrders || PRELOADED_WORK_ORDERS;
             const lfItems = (serverData.levelingFootItems && serverData.levelingFootItems.length > 0)
               ? serverData.levelingFootItems
               : PRELOADED_LEVELING_FOOT_ITEMS;
@@ -754,26 +913,39 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           const storedUsers = localStorage.getItem('maint_users');
           const storedKnowledge = localStorage.getItem('app_cmms_knowledge_items');
 
-          const machs = storedMachines
+          const rawMachs = storedMachines
             ? sanitizeMachines(JSON.parse(storedMachines))
             : sanitizeMachines(PRELOADED_MACHINES);
-          const techs = storedTechs ? JSON.parse(storedTechs) : PRELOADED_TECHNICIANS;
+          const pm2569Local = applyPm2569MigrationIfNeeded(
+            rawMachs,
+            storedPlans ? JSON.parse(storedPlans) : undefined,
+            storedSchedules ? JSON.parse(storedSchedules) : undefined,
+            storedTechs ? JSON.parse(storedTechs) : undefined
+          );
+          if (pm2569Local.migrated) fallbackMigrated = true;
+          const machs = pm2569Local.machines;
+          const techs = pm2569Local.technicians;
           const emps = storedEmployees ? JSON.parse(storedEmployees) : PRELOADED_TECHNICIANS.map((tech, idx) => ({
             id: `ENG-${String(idx + 1).padStart(3, '0')}`,
             name: tech,
             position: 'ช่างบำรุงรักษา',
             password: '1234'
           }));
-          const plans = storedPlans ? JSON.parse(storedPlans) : PRELOADED_PM_PLANS;
-          const scheds = storedSchedules ? JSON.parse(storedSchedules) : PRELOADED_SCHEDULES;
-          const reps = sanitizeRepairs(storedRepairs ? JSON.parse(storedRepairs) : undefined);
+          const plans = pm2569Local.pmPlans;
+          const scheds = pm2569Local.schedules;
+          const wos = storedWorkOrders ? JSON.parse(storedWorkOrders) : PRELOADED_WORK_ORDERS;
+          const pmRepairNormLocal = normalizePmRepairsToShutdown(
+            sanitizeRepairs(storedRepairs ? JSON.parse(storedRepairs) : undefined),
+            wos
+          );
+          if (pmRepairNormLocal.changed) fallbackMigrated = true;
+          const reps = pmRepairNormLocal.repairs;
           const imps = storedImprovements ? JSON.parse(storedImprovements) : PRELOADED_IMPROVEMENTS;
           const setups = storedSetups ? JSON.parse(storedSetups) : PRELOADED_SETUPS;
           const parts = storedSpareParts ? JSON.parse(storedSpareParts) : PRELOADED_SPARE_PARTS;
           const stockTxs: StockTransaction[] = storedStockTransactions ? JSON.parse(storedStockTransactions) : [];
           const cd5 = storedCd5 ? JSON.parse(storedCd5) : PRELOADED_CD5_PROJECTS;
           const reqs = storedWorkRequests ? JSON.parse(storedWorkRequests) : PRELOADED_WORK_REQUESTS;
-          const wos = storedWorkOrders ? JSON.parse(storedWorkOrders) : PRELOADED_WORK_ORDERS;
           const lfItems: LevelingFootItem[] = storedLevelingFoot ? JSON.parse(storedLevelingFoot) : PRELOADED_LEVELING_FOOT_ITEMS;
           const iasItems: IAssureItem[] = storedIAssure ? JSON.parse(storedIAssure) : PRELOADED_IASSURE_ITEMS;
           const userList: UserAccount[] = ensureAllDefaultUsers(storedUsers ? JSON.parse(storedUsers) : DEFAULT_USER_ACCOUNTS);
@@ -837,7 +1009,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
 
       if (resolvedData) {
-        lastSavedJsonRef.current = serializeDbState(resolvedData);
+        lastSavedJsonRef.current = fallbackMigrated ? '' : serializeDbState(resolvedData);
       }
       try {
         localStorage.setItem('cpram_cleared_machine_fields_v1', 'migrated');
@@ -846,8 +1018,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       setIsLoaded(true);
 
-      // If Cloud Firestore was empty, automatically seed all initial factory data to Cloud Firestore!
-      if (!loadedFromCloud && resolvedData && !isCloudQuotaExceeded()) {
+      // Only seed Cloud Firestore if Cloud was genuinely empty (NEVER overwrite Cloud after a load error!)
+      if (!loadedFromCloud && !cloudLoadFailed && resolvedData && !isCloudQuotaExceeded()) {
         try {
           await saveDatabaseToFirebase(resolvedData);
           lastSavedJsonRef.current = serializeDbState(resolvedData);
@@ -860,14 +1032,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           console.log("Successfully seeded initial data to Cloud Firestore.");
         } catch (seedErr) {
           if (isQuotaExceededError(seedErr)) {
-            await markCloudQuotaExceeded();
+            await markCloudQuotaExceeded('write');
             setFirebaseStatus('quota-exceeded');
           } else {
             console.warn("Could not seed to Cloud Firestore:", seedErr);
             setFirebaseStatus('offline');
           }
         }
-      } else if (isCloudQuotaExceeded()) {
+      } else if (isCloudQuotaExceeded() || isCloudReadQuotaExceeded()) {
         setFirebaseStatus('quota-exceeded');
       }
     };
@@ -1024,7 +1196,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           setEmployees(cloudData.employees || []);
           setPmPlans(cloudData.pmPlans || PRELOADED_PM_PLANS);
           setSchedules(cloudData.schedules || PRELOADED_SCHEDULES);
-          setRepairs(sanitizeRepairs(cloudData.repairs));
+          const remoteWos = cloudData.workOrders && cloudData.workOrders.length > 0 ? cloudData.workOrders : workOrders;
+          setRepairs(normalizePmRepairsToShutdown(sanitizeRepairs(cloudData.repairs), remoteWos).repairs);
           setImprovements(cloudData.improvements || PRELOADED_IMPROVEMENTS);
           setSetupLogs(cloudData.setupLogs || PRELOADED_SETUPS);
           setSpareParts(cloudData.spareParts || PRELOADED_SPARE_PARTS);
@@ -1076,7 +1249,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Manual one-click trigger to force-sync with Cloud Firestore
   const syncWithFirebaseNow = async (): Promise<boolean> => {
-    if (isCloudQuotaExceeded()) {
+    if (isCloudReadQuotaExceeded()) {
       setFirebaseStatus('quota-exceeded');
       return false;
     }
@@ -1084,26 +1257,35 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setFirebaseStatus('syncing');
       const cloudData = await loadDatabaseFromFirebase();
       if (cloudData && cloudData.machines && cloudData.machines.length > 0) {
-        setMachines(sanitizeMachines(cloudData.machines));
-        setTechnicians(cloudData.technicians && cloudData.technicians.length > 0 ? cloudData.technicians : PRELOADED_TECHNICIANS);
+        const pm2569 = applyPm2569MigrationIfNeeded(
+          sanitizeMachines(cloudData.machines),
+          cloudData.pmPlans,
+          cloudData.schedules,
+          cloudData.technicians
+        );
+        const resolvedWos = cloudData.workOrders && cloudData.workOrders.length > 0 ? cloudData.workOrders : workOrders;
+        const resolvedRepairs = normalizePmRepairsToShutdown(sanitizeRepairs(cloudData.repairs), resolvedWos).repairs;
+        const resolvedParts = cloudData.spareParts || PRELOADED_SPARE_PARTS;
+        const resolvedStockTx = cloudData.stockTransactions || [];
+        const resolvedReqs = cloudData.workRequests && cloudData.workRequests.length > 0
+          ? sanitizeWorkRequests(cloudData.workRequests)
+          : workRequests;
+
+        isApplyingRemoteRef.current = true;
+        setMachines(pm2569.machines);
+        setTechnicians(pm2569.technicians);
         setEmployees(cloudData.employees || []);
-        setPmPlans(cloudData.pmPlans || PRELOADED_PM_PLANS);
-        setSchedules(cloudData.schedules || PRELOADED_SCHEDULES);
-        setRepairs(sanitizeRepairs(cloudData.repairs));
+        setPmPlans(pm2569.pmPlans);
+        setSchedules(pm2569.schedules);
+        setRepairs(resolvedRepairs);
         setImprovements(cloudData.improvements || PRELOADED_IMPROVEMENTS);
         setSetupLogs(cloudData.setupLogs || PRELOADED_SETUPS);
-        setSpareParts(cloudData.spareParts || PRELOADED_SPARE_PARTS);
-        if (cloudData.stockTransactions) {
-          setStockTransactions(cloudData.stockTransactions);
-        }
+        setSpareParts(resolvedParts);
+        setStockTransactions(resolvedStockTx);
         setLeaves(cloudData.leaves || []);
         setCd5Projects(cloudData.cd5Projects || PRELOADED_CD5_PROJECTS);
-        if (cloudData.workRequests && cloudData.workRequests.length > 0) {
-          setWorkRequests(sanitizeWorkRequests(cloudData.workRequests));
-        }
-        if (cloudData.workOrders && cloudData.workOrders.length > 0) {
-          setWorkOrders(cloudData.workOrders);
-        }
+        setWorkRequests(resolvedReqs);
+        setWorkOrders(resolvedWos);
         if (cloudData.levelingFootItems && cloudData.levelingFootItems.length > 0) {
           setLevelingFootItems(cloudData.levelingFootItems);
         }
@@ -1114,13 +1296,46 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           setKnowledgeItems(cloudData.knowledgeItems);
         }
         if (cloudData.users && cloudData.users.length > 0) {
-          setUsers(cloudData.users);
+          setUsers(ensureAllDefaultUsers(cloudData.users));
         }
         if (cloudData.settings && Object.keys(cloudData.settings).length > 0) {
           setSettings(cloudData.settings);
         }
-        lastSavedJsonRef.current = serializeDbState(cloudData);
-      } else {
+
+        const mirrorPayload: AppDatabaseState = {
+          machines: pm2569.machines,
+          technicians: pm2569.technicians,
+          employees: cloudData.employees || [],
+          pmPlans: pm2569.pmPlans,
+          schedules: pm2569.schedules,
+          repairs: resolvedRepairs,
+          improvements: cloudData.improvements || PRELOADED_IMPROVEMENTS,
+          setupLogs: (cloudData.setupLogs || PRELOADED_SETUPS) as SetupLog[],
+          leaves: cloudData.leaves || [],
+          spareParts: resolvedParts,
+          stockTransactions: resolvedStockTx,
+          cd5Projects: cloudData.cd5Projects || PRELOADED_CD5_PROJECTS,
+          workRequests: resolvedReqs,
+          workOrders: resolvedWos,
+          levelingFootItems: cloudData.levelingFootItems && cloudData.levelingFootItems.length > 0 ? cloudData.levelingFootItems : levelingFootItems,
+          iAssureItems: cloudData.iAssureItems && cloudData.iAssureItems.length > 0 ? cloudData.iAssureItems : iAssureItems,
+          knowledgeItems: cloudData.knowledgeItems && cloudData.knowledgeItems.length > 0 ? cloudData.knowledgeItems : knowledgeItems,
+          users: cloudData.users && cloudData.users.length > 0 ? ensureAllDefaultUsers(cloudData.users) : users,
+          settings: cloudData.settings && Object.keys(cloudData.settings).length > 0 ? cloudData.settings : settings
+        };
+
+        // Mirror freshly pulled Cloud data to Local Server
+        fetch('/api/db', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(mirrorPayload)
+        }).catch(() => {});
+
+        lastSavedJsonRef.current = serializeDbState(mirrorPayload);
+        setTimeout(() => {
+          isApplyingRemoteRef.current = false;
+        }, 600);
+      } else if (!isCloudQuotaExceeded()) {
         const payload = {
           machines, technicians, employees, pmPlans, schedules,
           repairs, improvements, setupLogs, leaves, spareParts, stockTransactions, cd5Projects, workRequests, workOrders, levelingFootItems, iAssureItems, knowledgeItems, settings, users
@@ -1139,7 +1354,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return true;
     } catch (err) {
       if (isQuotaExceededError(err)) {
-        await markCloudQuotaExceeded();
+        await markCloudQuotaExceeded('both');
         setFirebaseStatus('quota-exceeded');
         return false;
       }
@@ -1153,9 +1368,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setFirebaseStatus('syncing');
     const ok = await resetCloudQuotaStatus();
     if (ok) {
-      setFirebaseStatus('connected');
-      setLastFirebaseSync(new Date().toLocaleTimeString('th-TH'));
-      return true;
+      // Immediately pull back all authoritative Cloud data so nothing looks missing!
+      await syncWithFirebaseNow();
+      return !isCloudQuotaExceeded();
     } else {
       setFirebaseStatus('quota-exceeded');
       return false;
@@ -1537,6 +1752,189 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }));
   };
 
+  const updateWorkOrderParts = (id: string, updatedParts: UsedPartItem[]) => {
+    const target = workOrders.find(w => w.id === id);
+    if (!target) return;
+
+    const nowIso = new Date().toISOString();
+    const todayDate = nowIso.slice(0, 10);
+
+    const cleanParts: UsedPartItem[] = updatedParts
+      .filter(p => Number(p.quantity) > 0 && (p.partName?.trim() || p.partId))
+      .map(p => {
+        const qty = Math.max(1, Number(p.quantity) || 1);
+        const unitPrice = Math.max(0, Number(p.pricePerUnit) || 0);
+        return {
+          ...p,
+          quantity: qty,
+          pricePerUnit: unitPrice,
+          totalCost: Math.round(qty * unitPrice * 100) / 100,
+          unit: p.unit || 'ชิ้น'
+        };
+      });
+
+    const newTotalPartsCost = Math.round(
+      cleanParts.reduce((sum, p) => sum + p.totalCost, 0) * 100
+    ) / 100;
+
+    if (target.status === 'CLOSED') {
+      // Compute stock delta for stock-tracked parts vs previous actualPartsUsed
+      const prevQtyByPartId = new Map<string, number>();
+      (target.actualPartsUsed || []).forEach(p => {
+        if (!p.isCustom) {
+          prevQtyByPartId.set(p.partId, (prevQtyByPartId.get(p.partId) || 0) + (Number(p.quantity) || 0));
+        }
+      });
+
+      const nextQtyByPartId = new Map<string, { qty: number; unitPrice: number }>();
+      cleanParts.forEach(p => {
+        if (!p.isCustom) {
+          const prev = nextQtyByPartId.get(p.partId);
+          nextQtyByPartId.set(p.partId, {
+            qty: (prev?.qty || 0) + p.quantity,
+            unitPrice: p.pricePerUnit
+          });
+        }
+      });
+
+      const allStockPartIds = new Set<string>([
+        ...Array.from(prevQtyByPartId.keys()),
+        ...Array.from(nextQtyByPartId.keys())
+      ]);
+
+      const newTransactions: StockTransaction[] = [];
+
+      if (allStockPartIds.size > 0) {
+        setSpareParts(prevParts => prevParts.map(sp => {
+          if (!allStockPartIds.has(sp.id)) return sp;
+          const prevUsed = prevQtyByPartId.get(sp.id) || 0;
+          const nextInfo = nextQtyByPartId.get(sp.id);
+          const nextUsed = nextInfo?.qty || 0;
+          const delta = nextUsed - prevUsed; // >0 means deduct more, <0 means return to stock
+          if (delta === 0) return sp;
+
+          const currentQty = typeof sp.quantity === 'number' ? sp.quantity : Number((sp as any).stock || 0);
+          const newQty = Math.max(0, currentQty - delta);
+          const txUnitPrice = nextInfo?.unitPrice ?? sp.pricePerUnit ?? 0;
+
+          newTransactions.push({
+            id: `tx-wo-adj-${Date.now()}-${sp.id}`,
+            partId: sp.id,
+            partName: sp.name,
+            type: delta > 0 ? 'OUT' : 'IN',
+            date: todayDate,
+            quantity: Math.abs(delta),
+            balanceBefore: currentQty,
+            balanceAfter: newQty,
+            unit: sp.unit || 'ชิ้น',
+            unitPrice: txUnitPrice,
+            totalValue: Math.round(Math.abs(delta) * txUnitPrice * 100) / 100,
+            machineName: target.machineName || target.machineId,
+            workRequestNo: target.workRequestNo || target.id,
+            operatorName: currentUser?.name || 'ผู้ดูแลระบบ',
+            note: delta > 0
+              ? `เบิกเพิ่มจากการแก้ไขใบงาน ${target.id}`
+              : `คืนสต็อกจากการลด/ลบอะไหล่ในใบงาน ${target.id}`,
+            createdAt: nowIso
+          });
+
+          return {
+            ...sp,
+            quantity: newQty,
+            stock: newQty,
+            lastUsedDate: delta > 0 ? todayDate : sp.lastUsedDate,
+            lastWorkRequestNo: delta > 0 ? (target.workRequestNo || target.id) : sp.lastWorkRequestNo
+          };
+        }));
+
+        if (newTransactions.length > 0) {
+          setStockTransactions(prev => [...newTransactions, ...prev]);
+        }
+      }
+
+      // Update closed Work Order
+      setWorkOrders(prev => prev.map(wo => {
+        if (wo.id === id) {
+          return {
+            ...wo,
+            actualPartsUsed: cleanParts,
+            totalPartsCost: newTotalPartsCost,
+            requiresParts: cleanParts.length > 0
+          };
+        }
+        return wo;
+      }));
+
+      // Keep linked RepairLog in sync
+      setRepairs(prevRepairs => prevRepairs.map(rep => {
+        const isMatch =
+          rep.workOrderId === target.id ||
+          rep.workOrderNo === target.id ||
+          (target.sourceRefId && rep.id === target.sourceRefId) ||
+          (target.workRequestNo && rep.id === target.workRequestNo);
+        if (isMatch) {
+          return {
+            ...rep,
+            usedParts: cleanParts,
+            hasPartsReplaced: cleanParts.length > 0,
+            ...(target.sourceType === 'PM' ? { stoppageType: 'SHUTDOWN' as StoppageType } : {})
+          };
+        }
+        return rep;
+      }));
+    } else {
+      // Open Work Order: update requiredParts + actualPartsUsed preview + readiness without deducting stock yet
+      const stockMap: Record<string, number> = {};
+      spareParts.forEach(p => {
+        stockMap[p.id] = typeof p.quantity === 'number' ? p.quantity : Number((p as any).stock || 0);
+      });
+
+      const nextRequiredParts: WorkOrderPartRequirement[] = cleanParts.map(p => {
+        const sp = spareParts.find(s => s.id === p.partId);
+        const avail = sp ? (typeof sp.quantity === 'number' ? sp.quantity : Number((sp as any).stock || 0)) : p.quantity;
+        return {
+          partId: p.partId,
+          partCode: sp?.id || p.partId,
+          partName: p.partName || sp?.name || p.partId,
+          quantityRequired: p.quantity,
+          quantityAvailable: avail,
+          isAvailable: p.isCustom ? true : avail >= p.quantity,
+          isReserved: false,
+          unitCost: p.pricePerUnit
+        };
+      });
+
+      setWorkOrders(prev => prev.map(wo => {
+        if (wo.id === id) {
+          const merged: WorkOrder = {
+            ...wo,
+            requiresParts: cleanParts.length > 0,
+            requiredParts: nextRequiredParts,
+            actualPartsUsed: cleanParts,
+            totalPartsCost: newTotalPartsCost
+          };
+          const readiness = evaluateWorkOrderReadiness(merged, stockMap);
+          let updatedStatus = merged.status;
+          if (updatedStatus === 'DRAFT' || updatedStatus === 'PENDING_SCHEDULE' || updatedStatus === 'READY_TO_RELEASE' || updatedStatus === 'WAITING_PARTS') {
+            if (readiness.gatePassed) {
+              updatedStatus = 'READY_TO_RELEASE';
+            } else if (!readiness.partsAvailable) {
+              updatedStatus = 'WAITING_PARTS';
+            } else {
+              updatedStatus = 'PENDING_SCHEDULE';
+            }
+          }
+          return {
+            ...merged,
+            status: updatedStatus,
+            readiness
+          };
+        }
+        return wo;
+      }));
+    }
+  };
+
   const deleteWorkOrder = (id: string) => {
     const target = workOrders.find(w => w.id === id);
     const targetNo = target?.workOrderNo;
@@ -1731,7 +2129,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // 3. SYNCHRONIZE WITH REPAIR LOG & MTBF / BAD ACTOR REPORT
     const actualDuration = completionData.actualDurationMins || target.estimatedDurationMins || 30;
     const hasParts = effectiveUsedParts.length > 0;
-    const stoppageType = detectStoppageType(hasParts, actualDuration);
+    const stoppageType: StoppageType = target.sourceType === 'PM'
+      ? 'SHUTDOWN'
+      : detectStoppageType(hasParts, actualDuration);
 
     let linkedRepairFound = false;
     setRepairs(prevRepairs => prevRepairs.map(rep => {
@@ -2099,7 +2499,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       levelingFootItems, setLevelingFootItems,
       iAssureItems, setIAssureItems,
       addKnowledgeItem, updateKnowledgeItem, deleteKnowledgeItem,
-      addWorkOrder, updateWorkOrder, deleteWorkOrder,
+      addWorkOrder, updateWorkOrder, updateWorkOrderParts, deleteWorkOrder,
       deleteRepair, deleteRepairsBatch,
       releaseWorkOrder, closeWorkOrder, createEmergencyBreakdownWorkOrder,
       updateMachinePlannedTime, updateAllMachinesPlannedTime,

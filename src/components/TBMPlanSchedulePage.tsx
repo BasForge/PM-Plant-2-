@@ -22,6 +22,7 @@ import {
 } from '../utils/tbmHelper';
 import { getTodayDateString, isPMOverdue, getPMOverdueDays } from '../utils/pmAlerts';
 import { PMExcelImportModal } from './PMExcelImportModal';
+import { PRELOADED_PM_PLANS_2569, PRELOADED_SCHEDULES_2569 } from '../data/pmPlan2569';
 
 interface TBMPlanSchedulePageProps {
   initialMachineId?: string;
@@ -53,7 +54,7 @@ export const TBMPlanSchedulePage: React.FC<TBMPlanSchedulePageProps> = ({
 
   const todayStr = getTodayDateString();
   const [currentYear, setCurrentYear] = useState<number>(2026);
-  const [selectedMonth, setSelectedMonth] = useState<number>(6); // Default June 2026
+  const [selectedMonth, setSelectedMonth] = useState<number>(() => new Date().getMonth() + 1);
   const [viewMode, setViewMode] = useState<'annual' | 'monthly_weeks' | 'machine_cards'>('annual');
 
   // Display style for Annual Matrix: 'dual' (P & A boxes) or 'unified' (single badge)
@@ -66,12 +67,13 @@ export const TBMPlanSchedulePage: React.FC<TBMPlanSchedulePageProps> = ({
   const [selectedCriticality, setSelectedCriticality] = useState<string>('ALL');
   const [selectedFrequency, setSelectedFrequency] = useState<string>('ALL');
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'DUE_THIS_MONTH' | 'OVERDUE' | 'COMPLETED' | 'IN_PROGRESS'>('ALL');
+  const [selectedWeekFilter, setSelectedWeekFilter] = useState<number | 'ALL'>('ALL');
 
   // Modals & Popovers
   const [showScheduleModal, setShowScheduleModal] = useState<boolean>(false);
   const [targetPlanForSchedule, setTargetPlanForSchedule] = useState<PMPlan | null>(null);
   const [scheduleDate, setScheduleDate] = useState<string>(todayStr);
-  const [scheduleTech, setScheduleTech] = useState<string>(technicians[0] || 'ช่างอุ้ย');
+  const [scheduleTechs, setScheduleTechs] = useState<string[]>([technicians[0] || 'สุวิทย์']);
   const [scheduleNotes, setScheduleNotes] = useState<string>('');
 
   // Add Plan Modal State
@@ -84,7 +86,7 @@ export const TBMPlanSchedulePage: React.FC<TBMPlanSchedulePageProps> = ({
   const [newSpareParts, setNewSpareParts] = useState<string>('');
   const [newTargetMonths, setNewTargetMonths] = useState<number[]>([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
   const [autoScheduleOnCreate, setAutoScheduleOnCreate] = useState<boolean>(false);
-  const [autoScheduleTech, setAutoScheduleTech] = useState<string>(technicians[0] || 'ช่างอุ้ย');
+  const [autoScheduleTechs, setAutoScheduleTechs] = useState<string[]>([technicians[0] || 'สุวิทย์']);
   const [newSteps, setNewSteps] = useState<{ title: string; stdTime: number }[]>([
     { title: 'ตรวจสอบสภาพภายนอกและการทำงาน', stdTime: 15 },
     { title: 'ตรวจเช็คจุดยึดและทำความสะอาด', stdTime: 15 }
@@ -359,6 +361,19 @@ export const TBMPlanSchedulePage: React.FC<TBMPlanSchedulePageProps> = ({
     };
   }, [enrichedPlans, machines, selectedMonth]);
 
+  // Resolve 1 to 3 responsible technicians for a plan/schedule item
+  const getAssignedTechnicians = (plan: PMPlan, scheduledItem?: PMScheduleItem): string[] => {
+    const raw = scheduledItem?.technicians && scheduledItem.technicians.length > 0
+      ? scheduledItem.technicians
+      : scheduledItem?.technician
+      ? [scheduledItem.technician]
+      : plan.signTech
+      ? plan.signTech.split(',').map(s => s.trim()).filter(Boolean)
+      : [technicians[0] || 'สุวิทย์'];
+    const unique = Array.from(new Set(raw.filter(Boolean)));
+    return (unique.length > 0 ? unique : [technicians[0] || 'สุวิทย์']).slice(0, 3);
+  };
+
   // Handler: Open Schedule PM Modal
   const handleOpenScheduleModal = (plan: PMPlan, presetMonth?: number) => {
     setTargetPlanForSchedule(plan);
@@ -372,11 +387,12 @@ export const TBMPlanSchedulePage: React.FC<TBMPlanSchedulePageProps> = ({
 
     if (existing) {
       setScheduleDate(existing.date);
-      setScheduleTech(existing.technician || technicians[0] || 'ช่างอุ้ย');
+      setScheduleTechs(getAssignedTechnicians(plan, existing));
       setScheduleNotes(existing.notes || `ใบงานบำรุงรักษาตามรอบ TBM (${plan.frequency}) เครื่อง ${plan.machineId}`);
     } else {
-      setScheduleDate(`${currentYear}-${monthStr}-15`);
-      setScheduleTech(technicians[0] || 'ช่างอุ้ย');
+      const targetWeek = plan.targetWeeks?.[0] || 1;
+      setScheduleDate(getBalancedDateInWeek(currentYear, m, targetWeek, 0));
+      setScheduleTechs(getAssignedTechnicians(plan));
       setScheduleNotes(`ใบงานบำรุงรักษาตามรอบ TBM (${plan.frequency}) เครื่อง ${plan.machineId}`);
     }
     setShowScheduleModal(true);
@@ -388,6 +404,10 @@ export const TBMPlanSchedulePage: React.FC<TBMPlanSchedulePageProps> = ({
   // Handler: Confirm Create / Update PM Schedule Task
   const handleConfirmSchedule = () => {
     if (!targetPlanForSchedule) return;
+
+    const cleanTechs = Array.from(new Set(scheduleTechs.filter(Boolean))).slice(0, 3);
+    const finalTechs = cleanTechs.length > 0 ? cleanTechs : [technicians[0] || 'สุวิทย์'];
+    const leadTech = finalTechs[0];
 
     const m = parseInt(scheduleDate.split('-')[1], 10);
     const monthStr = String(m).padStart(2, '0');
@@ -420,8 +440,8 @@ export const TBMPlanSchedulePage: React.FC<TBMPlanSchedulePageProps> = ({
         scheduledDate: scheduleDate,
         scheduledStartTime: '08:30',
         estimatedDurationMins: targetPlanForSchedule.ttm || 60,
-        assignedTechnicians: [scheduleTech],
-        leadTechnician: scheduleTech,
+        assignedTechnicians: finalTechs,
+        leadTechnician: leadTech,
         requiresParts: Boolean(targetPlanForSchedule.spareParts),
         requiredParts: [],
         lotoRequired: true,
@@ -437,21 +457,21 @@ export const TBMPlanSchedulePage: React.FC<TBMPlanSchedulePageProps> = ({
         const next = [...prev];
         next[existingIndex] = {
           ...next[existingIndex],
-          technician: scheduleTech,
-          technicians: [scheduleTech],
+          technician: leadTech,
+          technicians: finalTechs,
           date: scheduleDate,
           notes: scheduleNotes
         };
         return next;
       });
       setShowScheduleModal(false);
-      showToast(`✏️ ปรับปรุงนัดหมายงาน PM เครื่อง ${targetPlanForSchedule.machineId} เรียบร้อยแล้ว (${scheduleDate})${woCreatedNo ? ` พร้อมสร้างใบสั่งงาน Work Order #${woCreatedNo}` : ''}`);
+      showToast(`✏️ ปรับปรุงนัดหมายงาน PM เครื่อง ${targetPlanForSchedule.machineId} (${finalTechs.join(', ')}) เรียบร้อยแล้ว (${scheduleDate})${woCreatedNo ? ` พร้อมสร้างใบสั่งงาน Work Order #${woCreatedNo}` : ''}`);
     } else {
       const newJob: PMScheduleItem = {
         id: `sched-tbm-${Date.now()}`,
         type: 'PM',
-        technician: scheduleTech,
-        technicians: [scheduleTech],
+        technician: leadTech,
+        technicians: finalTechs,
         date: scheduleDate,
         machineId: targetPlanForSchedule.machineId,
         pmPlanId: targetPlanForSchedule.id,
@@ -462,7 +482,7 @@ export const TBMPlanSchedulePage: React.FC<TBMPlanSchedulePageProps> = ({
 
       setSchedules(prev => [newJob, ...prev]);
       setShowScheduleModal(false);
-      showToast(`✅ ออกใบงาน PM เครื่อง ${targetPlanForSchedule.machineId} เข้าตารางช่างเรียบร้อยแล้ว (${scheduleDate})${woCreatedNo ? ` พร้อมสร้างใบสั่งงาน Work Order #${woCreatedNo}` : ''}`);
+      showToast(`✅ ออกใบงาน PM เครื่อง ${targetPlanForSchedule.machineId} (${finalTechs.join(', ')}) เข้าตารางช่างเรียบร้อยแล้ว (${scheduleDate})${woCreatedNo ? ` พร้อมสร้างใบสั่งงาน Work Order #${woCreatedNo}` : ''}`);
     }
   };
 
@@ -513,8 +533,11 @@ export const TBMPlanSchedulePage: React.FC<TBMPlanSchedulePageProps> = ({
     showToast(`✓ บันทึกผลเสร็จสิ้นงาน PM ${plan.machineId} (${plan.title}) ในเดือน ${monthNamesThai[month - 1]}/${currentYear}`);
   };
 
-  // Handler: Change Technician in Monthly View
-  const handleAssignTechnician = (plan: PMPlan, newTech: string, month: number) => {
+  // Handler: Change Technicians (up to 3 people) in Monthly View
+  const handleAssignTechnicians = (plan: PMPlan, newTechs: string[], month: number) => {
+    const cleanTechs = Array.from(new Set(newTechs.filter(Boolean))).slice(0, 3);
+    const finalTechs = cleanTechs.length > 0 ? cleanTechs : [technicians[0] || 'สุวิทย์'];
+    const leadTech = finalTechs[0];
     const monthStr = String(month).padStart(2, '0');
     const existingIndex = schedules.findIndex(
       s => s.type === 'PM' && s.machineId === plan.machineId && s.pmPlanId === plan.id && s.date.startsWith(`${currentYear}-${monthStr}`)
@@ -525,18 +548,19 @@ export const TBMPlanSchedulePage: React.FC<TBMPlanSchedulePageProps> = ({
         const next = [...prev];
         next[existingIndex] = {
           ...next[existingIndex],
-          technician: newTech,
-          technicians: [newTech]
+          technician: leadTech,
+          technicians: finalTechs
         };
         return next;
       });
     } else {
+      const targetWeek = plan.targetWeeks?.[0] || 1;
       const newJob: PMScheduleItem = {
         id: `sched-tbm-${Date.now()}`,
         type: 'PM',
-        technician: newTech,
-        technicians: [newTech],
-        date: `${currentYear}-${monthStr}-15`,
+        technician: leadTech,
+        technicians: finalTechs,
+        date: getBalancedDateInWeek(currentYear, month, targetWeek, 0),
         machineId: plan.machineId,
         pmPlanId: plan.id,
         status: 'รอดำเนินการ',
@@ -545,7 +569,7 @@ export const TBMPlanSchedulePage: React.FC<TBMPlanSchedulePageProps> = ({
       setSchedules(prev => [newJob, ...prev]);
     }
 
-    showToast(`👤 มอบหมายช่าง "${newTech}" รับผิดชอบงาน PM ${plan.machineId}`);
+    showToast(`👤 มอบหมายช่าง (${finalTechs.length} คน): ${finalTechs.join(', ')} — ${plan.machineId}`);
   };
 
   // Handler: Change Status in Monthly View
@@ -566,12 +590,14 @@ export const TBMPlanSchedulePage: React.FC<TBMPlanSchedulePageProps> = ({
         return next;
       });
     } else {
+      const targetWeek = plan.targetWeeks?.[0] || 1;
+      const defaultTech = plan.signTech || technicians[0] || 'สุวิทย์';
       const newJob: PMScheduleItem = {
         id: `sched-tbm-${Date.now()}`,
         type: 'PM',
-        technician: technicians[0] || 'ช่างอุ้ย',
-        technicians: [technicians[0] || 'ช่างอุ้ย'],
-        date: `${currentYear}-${monthStr}-15`,
+        technician: defaultTech,
+        technicians: [defaultTech],
+        date: getBalancedDateInWeek(currentYear, month, targetWeek, 0),
         machineId: plan.machineId,
         pmPlanId: plan.id,
         status: newStatus,
@@ -584,13 +610,38 @@ export const TBMPlanSchedulePage: React.FC<TBMPlanSchedulePageProps> = ({
     showToast(`🔄 อัปเดตสถานะงาน PM เป็น "${newStatus}" เรียบร้อยแล้ว`);
   };
 
+  // Resolve effective week (1-5) for a plan in a month without ever hardcoding W2
+  const getEffectiveWeekForPlan = (plan: PMPlan, scheduledItem?: PMScheduleItem, fallbackIndex = 0): number => {
+    if (scheduledItem?.date) {
+      const dayOfSched = parseInt(scheduledItem.date.split('-')[2], 10);
+      if (!Number.isNaN(dayOfSched)) {
+        return dayOfSched <= 7 ? 1 : dayOfSched <= 14 ? 2 : dayOfSched <= 21 ? 3 : dayOfSched <= 28 ? 4 : 5;
+      }
+    }
+    const targetW = plan.targetWeeks?.[0];
+    if (targetW && targetW >= 1 && targetW <= 5) {
+      return targetW;
+    }
+    return (fallbackIndex % 4) + 1;
+  };
+
+  // Compute weekday (Mon-Sat) date inside W1(1-7), W2(8-14), W3(15-21), W4(22-28)
+  const getBalancedDateInWeek = (year: number, month: number, weekNum: number, spreadIndex: number): string => {
+    const startDay = (weekNum - 1) * 7 + 1;
+    const endDay = weekNum === 5 ? new Date(year, month, 0).getDate() : weekNum * 7;
+    const weekdays: number[] = [];
+    for (let d = startDay; d <= endDay; d++) {
+      const dt = new Date(year, month - 1, d);
+      if (dt.getDay() !== 0) weekdays.push(d);
+    }
+    const chosenDay = weekdays[spreadIndex % weekdays.length] || startDay;
+    return `${year}-${String(month).padStart(2, '0')}-${String(chosenDay).padStart(2, '0')}`;
+  };
+
   // Handler: Move Plan to Week (W1-W5)
   const handleAssignWeek = (plan: PMPlan, weekNumber: number, month: number) => {
     const monthStr = String(month).padStart(2, '0');
-    // Map week to representative day: W1->4, W2->11, W3->18, W4->25, W5->29
-    const dayMap = [4, 11, 18, 25, 29];
-    const targetDay = String(dayMap[weekNumber - 1] || 15).padStart(2, '0');
-    const newDateStr = `${currentYear}-${monthStr}-${targetDay}`;
+    const newDateStr = getBalancedDateInWeek(currentYear, month, weekNumber, 0);
 
     const existingIndex = schedules.findIndex(
       s => s.type === 'PM' && s.machineId === plan.machineId && s.pmPlanId === plan.id && s.date.startsWith(`${currentYear}-${monthStr}`)
@@ -606,21 +657,101 @@ export const TBMPlanSchedulePage: React.FC<TBMPlanSchedulePageProps> = ({
         return next;
       });
     } else {
+      const defaultTech = plan.signTech || technicians[0] || 'สุวิทย์';
       const newJob: PMScheduleItem = {
-        id: `sched-tbm-${Date.now()}`,
+        id: `sched-tbm-${Date.now()}-${plan.machineId}`,
         type: 'PM',
-        technician: technicians[0] || 'ช่างอุ้ย',
-        technicians: [technicians[0] || 'ช่างอุ้ย'],
+        technician: defaultTech,
+        technicians: [defaultTech],
         date: newDateStr,
         machineId: plan.machineId,
         pmPlanId: plan.id,
         status: 'รอดำเนินการ',
-        duration: plan.ttm || 45
+        duration: plan.ttm || 45,
+        title: `PM W${weekNumber} - ${plan.machineName || plan.machineId}`
       };
       setSchedules(prev => [newJob, ...prev]);
     }
 
-    showToast(`📅 ย้ายงาน PM ไปสัปดาห์ W${weekNumber} (${newDateStr})`);
+    setPmPlans(prev =>
+      prev.map(p => (p.id === plan.id ? { ...p, targetWeeks: [weekNumber] } : p))
+    );
+
+    showToast(`ย้ายงาน PM ${plan.machineId} ไปสัปดาห์ W${weekNumber} (${newDateStr})`);
+  };
+
+  // Handler: Evenly distribute all current plans across W1, W2, W3, W4 for all 12 months
+  const handleBalanceWeeksEvenly = () => {
+    if (pmPlans.length === 0) return;
+
+    const updatedPlans: PMPlan[] = pmPlans.map((plan, idx) => {
+      const assignedWeek = (idx % 4) + 1;
+      return {
+        ...plan,
+        targetWeeks: [assignedWeek]
+      };
+    });
+
+    const weekCounters: Record<number, number> = { 1: 0, 2: 0, 3: 0, 4: 0 };
+    const nonYearPmSchedules = schedules.filter(
+      s => s.type !== 'PM' || !s.date.startsWith(`${currentYear}-`)
+    );
+    const existingByKey = new Map<string, PMScheduleItem>();
+    schedules.forEach(s => {
+      if (s.type === 'PM' && s.date.startsWith(`${currentYear}-`)) {
+        const mKey = s.date.slice(0, 7);
+        existingByKey.set(`${s.pmPlanId}__${mKey}`, s);
+      }
+    });
+
+    const rebuiltSchedules: PMScheduleItem[] = [];
+    updatedPlans.forEach(plan => {
+      const wNum = (plan.targetWeeks?.[0] || 1) as 1 | 2 | 3 | 4;
+      const spreadIdx = weekCounters[wNum]++;
+      const months = plan.targetMonths && plan.targetMonths.length > 0
+        ? plan.targetMonths
+        : getPlannedMonthsForFrequency(plan.frequency);
+      const owner = plan.signTech || technicians[0] || 'สุวิทย์';
+
+      months.forEach(m => {
+        const mPrefix = `${currentYear}-${String(m).padStart(2, '0')}`;
+        const existing = existingByKey.get(`${plan.id}__${mPrefix}`);
+        const dateStr = getBalancedDateInWeek(currentYear, m, wNum, spreadIdx);
+        if (existing) {
+          rebuiltSchedules.push({
+            ...existing,
+            date: existing.status === 'เสร็จสิ้น' ? existing.date : dateStr
+          });
+        } else {
+          rebuiltSchedules.push({
+            id: `sched-pm2569-${plan.machineId}-m${String(m).padStart(2, '0')}`,
+            type: 'PM',
+            technician: owner,
+            technicians: [owner],
+            date: dateStr,
+            machineId: plan.machineId,
+            pmPlanId: plan.id,
+            status: 'รอดำเนินการ',
+            duration: plan.ttm || 30,
+            title: `PM W${wNum} - ${plan.machineName || plan.machineId}`
+          });
+        }
+      });
+    });
+
+    setPmPlans(updatedPlans);
+    setSchedules([...rebuiltSchedules, ...nonYearPmSchedules]);
+    setSelectedWeekFilter('ALL');
+    showToast(`กระจายแผน ${updatedPlans.length} เครื่อง ครบทั้ง W1–W4 เท่าๆ กัน (${weekCounters[1]}/${weekCounters[2]}/${weekCounters[3]}/${weekCounters[4]} เครื่อง) เรียบร้อยแล้ว`);
+  };
+
+  // Handler: Restore exact W1-W4 distribution from PDF 2569 (F-QMS-011/02)
+  const handleResetToPdf2569Weeks = () => {
+    const nonPmSchedules = schedules.filter(s => s.type !== 'PM');
+    setPmPlans(PRELOADED_PM_PLANS_2569);
+    setSchedules([...PRELOADED_SCHEDULES_2569, ...nonPmSchedules]);
+    setSelectedWeekFilter('ALL');
+    showToast('โหลดแผน PM 2569 ตามไฟล์ PDF (W1: 58 | W2: 16 | W3: 35 | W4: 50 เครื่อง) ครบทั้ง 12 เดือนแล้ว');
   };
 
   // Handler: Auto-generate standard TBM plans
@@ -661,7 +792,7 @@ export const TBMPlanSchedulePage: React.FC<TBMPlanSchedulePageProps> = ({
     setNewSpareParts('');
     setNewTargetMonths([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
     setAutoScheduleOnCreate(false);
-    setAutoScheduleTech(technicians[0] || 'ช่างอุ้ย');
+    setAutoScheduleTechs([technicians[0] || 'สุวิทย์']);
     setNewSteps([
       { title: 'ตรวจสอบสภาพภายนอกและการทำงาน', stdTime: 15 },
       { title: 'ตรวจเช็คจุดยึดและทำความสะอาด', stdTime: 15 }
@@ -672,7 +803,7 @@ export const TBMPlanSchedulePage: React.FC<TBMPlanSchedulePageProps> = ({
   // Handler: Add New Custom TBM Plan
   const handleCreateNewPlan = () => {
     if (!newMachineId || !newTitle.trim()) {
-      alert('กรุณาระบุรหัสเครื่องจักรและหัวข้องาน PM');
+      showToast('กรุณาระบุรหัสเครื่องจักรและหัวข้องาน PM');
       return;
     }
 
@@ -697,12 +828,14 @@ export const TBMPlanSchedulePage: React.FC<TBMPlanSchedulePageProps> = ({
 
     // If user checked autoScheduleOnCreate, create schedule items for selected target months!
     if (autoScheduleOnCreate && plannedMonths.length > 0) {
+      const cleanAutoTechs = Array.from(new Set(autoScheduleTechs.filter(Boolean))).slice(0, 3);
+      const finalAutoTechs = cleanAutoTechs.length > 0 ? cleanAutoTechs : [technicians[0] || 'สุวิทย์'];
       const newSchedules: PMScheduleItem[] = plannedMonths.map((m, idx) => ({
         id: `sched-auto-${Date.now()}-${idx}`,
         type: 'PM',
-        technician: autoScheduleTech,
-        technicians: [autoScheduleTech],
-        date: `${currentYear}-${String(m).padStart(2, '0')}-15`,
+        technician: finalAutoTechs[0],
+        technicians: finalAutoTechs,
+        date: getBalancedDateInWeek(currentYear, m, 1, idx),
         machineId: newMachineId,
         pmPlanId: newPlanObj.id,
         status: 'รอดำเนินการ',
@@ -2281,6 +2414,84 @@ export const TBMPlanSchedulePage: React.FC<TBMPlanSchedulePageProps> = ({
             </div>
           </div>
 
+          {/* Week Distribution Summary & Quick Rebalance Bar */}
+          {(() => {
+            const monthPlans = filteredPlans.filter(p => p.monthStatusMap[selectedMonth]?.status !== 'none');
+            const weekCounts: Record<number, number> = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
+            monthPlans.forEach((plan, idx) => {
+              const w = getEffectiveWeekForPlan(plan, plan.monthStatusMap[selectedMonth]?.item, idx);
+              weekCounts[w] = (weekCounts[w] || 0) + 1;
+            });
+
+            return (
+              <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-3.5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedWeekFilter('ALL')}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition whitespace-nowrap cursor-pointer ${
+                      selectedWeekFilter === 'ALL'
+                        ? 'bg-indigo-600 text-white'
+                        : 'bg-slate-950 text-slate-300 border border-slate-800 hover:border-slate-600'
+                    }`}
+                  >
+                    ทุกสัปดาห์ ({monthPlans.length})
+                  </button>
+                  {[1, 2, 3, 4].map(w => (
+                    <button
+                      key={w}
+                      type="button"
+                      onClick={() => setSelectedWeekFilter(selectedWeekFilter === w ? 'ALL' : w)}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold font-mono tabular-nums transition whitespace-nowrap cursor-pointer ${
+                        selectedWeekFilter === w
+                          ? 'bg-cyan-500 text-slate-950'
+                          : 'bg-slate-950 text-slate-300 border border-slate-800 hover:border-cyan-500/50'
+                      }`}
+                    >
+                      W{w}: {weekCounts[w]} เครื่อง
+                    </button>
+                  ))}
+                  {weekCounts[5] > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedWeekFilter(selectedWeekFilter === 5 ? 'ALL' : 5)}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold font-mono tabular-nums transition whitespace-nowrap cursor-pointer ${
+                        selectedWeekFilter === 5
+                          ? 'bg-cyan-500 text-slate-950'
+                          : 'bg-slate-950 text-slate-300 border border-slate-800 hover:border-cyan-500/50'
+                      }`}
+                    >
+                      W5: {weekCounts[5]} เครื่อง
+                    </button>
+                  )}
+                </div>
+
+                {canEdit && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleBalanceWeeksEvenly}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-300 border border-cyan-500/40 text-xs font-bold transition whitespace-nowrap cursor-pointer"
+                      title="กระจายเครื่องจักรทั้งหมดเท่าๆ กันทั้ง W1, W2, W3, W4 ตลอด 12 เดือน"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      กระจายเท่ากัน W1–W4
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleResetToPdf2569Weeks}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-bold transition whitespace-nowrap cursor-pointer"
+                      title="ตั้งรอบสัปดาห์ W1–W4 กลับตามแผน PDF 2569 (W1:58, W2:16, W3:35, W4:50)"
+                    >
+                      <CalendarRange className="w-3.5 h-3.5" />
+                      ตามแผน PDF 2569
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
           {/* Weekly Schedule Table (Matching Image 3) */}
           <div className="bg-slate-900 border border-slate-800 rounded-2xl shadow-xl overflow-hidden">
             <div className="overflow-x-auto">
@@ -2312,9 +2523,9 @@ export const TBMPlanSchedulePage: React.FC<TBMPlanSchedulePageProps> = ({
                       กิจกรรมที่ต้องทำ (TBM Task)
                     </th>
 
-                    {/* 3. Manpower Allocation (ช่างผู้รับผิดชอบ) */}
-                    <th className="py-3 px-3 w-44">
-                      ช่างผู้รับผิดชอบ (Manpower)
+                    {/* 3. Manpower Allocation (ช่างผู้รับผิดชอบ สูงสุด 3 คน) */}
+                    <th className="py-3 px-3 min-w-[215px] w-56">
+                      ช่างผู้รับผิดชอบ (สูงสุด 3 คน)
                     </th>
 
                     {/* 4. Weekly Columns W1 to W5 */}
@@ -2352,29 +2563,37 @@ export const TBMPlanSchedulePage: React.FC<TBMPlanSchedulePageProps> = ({
                 </thead>
 
                 <tbody className="divide-y divide-slate-800/60 text-xs">
-                  {filteredPlans.filter(p => p.monthStatusMap[selectedMonth]?.status !== 'none').length === 0 ? (
-                    <tr>
-                      <td colSpan={11} className="py-14 text-center text-slate-500">
-                        <Calendar className="w-10 h-10 mx-auto mb-2 text-slate-600 opacity-60" />
-                        <p className="font-semibold text-slate-400">ไม่มีแผน PM ที่มีกำหนดในเดือน{monthNamesFullThai[selectedMonth - 1]}</p>
-                        <p className="text-xs text-slate-500 mt-1">ลองสลับเดือน หรือตรวจสอบตัวกรองด้านบน</p>
-                      </td>
-                    </tr>
-                  ) : (
-                    filteredPlans
+                  {(() => {
+                    const visibleMonthlyPlans = filteredPlans
                       .filter(p => p.monthStatusMap[selectedMonth]?.status !== 'none')
-                      .map(plan => {
+                      .map((plan, idx) => ({
+                        plan,
+                        activeWeek: getEffectiveWeekForPlan(plan, plan.monthStatusMap[selectedMonth]?.item, idx)
+                      }))
+                      .filter(row => selectedWeekFilter === 'ALL' || row.activeWeek === selectedWeekFilter);
+
+                    if (visibleMonthlyPlans.length === 0) {
+                      return (
+                        <tr>
+                          <td colSpan={11} className="py-14 text-center text-slate-500">
+                            <Calendar className="w-10 h-10 mx-auto mb-2 text-slate-600 opacity-60" />
+                            <p className="font-semibold text-slate-400">ไม่มีแผน PM ที่มีกำหนดในเดือน{monthNamesFullThai[selectedMonth - 1]}</p>
+                            <p className="text-xs text-slate-500 mt-1">ลองสลับเดือน สัปดาห์ หรือตรวจสอบตัวกรองด้านบน</p>
+                          </td>
+                        </tr>
+                      );
+                    }
+
+                    return visibleMonthlyPlans.map(({ plan, activeWeek }) => {
                         const mData = plan.monthStatusMap[selectedMonth];
                         const freqStyle = FREQUENCY_BADGE_STYLES[plan.frequency] || FREQUENCY_BADGE_STYLES['รายเดือน'];
                         const crit = plan.criticality;
 
-                        // Find active week for this task
+                        // Find active schedule item for this task
                         const scheduledItem = mData?.item;
-                        const dayOfSched = scheduledItem ? parseInt(scheduledItem.date.split('-')[2], 10) : 12;
-                        const activeWeek = dayOfSched <= 7 ? 1 : dayOfSched <= 14 ? 2 : dayOfSched <= 21 ? 3 : dayOfSched <= 28 ? 4 : 5;
 
-                        // Assigned technician
-                        const assignedTech = scheduledItem?.technician || scheduledItem?.technicians?.[0] || (technicians[0] || 'ช่างอุ้ย');
+                        // Assigned technicians (1 to 3 people)
+                        const assignedTechs = getAssignedTechnicians(plan, scheduledItem);
 
                         // Current status string
                         const currentStatus = scheduledItem?.status || (mData?.status === 'completed' ? 'เสร็จสิ้น' : 'รอดำเนินการ');
@@ -2445,19 +2664,74 @@ export const TBMPlanSchedulePage: React.FC<TBMPlanSchedulePageProps> = ({
                               </div>
                             </td>
 
-                            {/* 3. Manpower Allocation (Technician Selector - Image 3) */}
-                            <td className="py-3 px-3">
-                              <div className="flex items-center gap-1.5">
-                                <User className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                                <select
-                                  value={assignedTech}
-                                  onChange={(e) => handleAssignTechnician(plan, e.target.value, selectedMonth)}
-                                  className="w-full py-1.5 px-2 bg-slate-950 border border-slate-700/80 rounded-lg text-slate-200 text-xs outline-none focus:border-indigo-500 font-medium cursor-pointer"
-                                >
-                                  {technicians.map(t => (
-                                    <option key={t} value={t}>{t}</option>
-                                  ))}
-                                </select>
+                            {/* 3. Manpower Allocation (Up to 3 Technicians) */}
+                            <td className="py-2.5 px-3 align-top">
+                              <div className="space-y-1.5">
+                                {assignedTechs.map((techName, tIdx) => {
+                                  const otherSelected = assignedTechs.filter((_, i) => i !== tIdx);
+                                  const availableOptions = Array.from(
+                                    new Set([
+                                      techName,
+                                      ...technicians.filter(t => !otherSelected.includes(t))
+                                    ])
+                                  );
+                                  return (
+                                    <div key={`${plan.id}-tech-${tIdx}`} className="flex items-center gap-1.5">
+                                      <span
+                                        className={`inline-flex items-center justify-center w-5 h-5 rounded text-[10px] font-bold font-mono shrink-0 ${
+                                          tIdx === 0
+                                            ? 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/30'
+                                            : 'bg-slate-800 text-slate-300 border border-slate-700'
+                                        }`}
+                                        title={tIdx === 0 ? 'ช่างหลัก' : `ช่างร่วมคนที่ ${tIdx + 1}`}
+                                      >
+                                        {tIdx + 1}
+                                      </span>
+                                      <select
+                                        value={techName}
+                                        onChange={(e) => {
+                                          const nextTechs = [...assignedTechs];
+                                          nextTechs[tIdx] = e.target.value;
+                                          handleAssignTechnicians(plan, nextTechs, selectedMonth);
+                                        }}
+                                        className="flex-1 min-w-0 py-1 px-2 bg-slate-950 border border-slate-700/80 rounded-lg text-slate-200 text-xs outline-none focus:border-cyan-500 font-medium cursor-pointer"
+                                      >
+                                        {availableOptions.map(t => (
+                                          <option key={t} value={t}>{t}</option>
+                                        ))}
+                                      </select>
+                                      {tIdx > 0 && (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            const nextTechs = assignedTechs.filter((_, i) => i !== tIdx);
+                                            handleAssignTechnicians(plan, nextTechs, selectedMonth);
+                                          }}
+                                          className="p-1 text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 rounded transition cursor-pointer shrink-0"
+                                          title="ลบช่างคนนี้ออก"
+                                        >
+                                          <X className="w-3.5 h-3.5" />
+                                        </button>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+
+                                {assignedTechs.length < 3 && technicians.some(t => !assignedTechs.includes(t)) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const nextAvailable = technicians.find(t => !assignedTechs.includes(t));
+                                      if (nextAvailable) {
+                                        handleAssignTechnicians(plan, [...assignedTechs, nextAvailable], selectedMonth);
+                                      }
+                                    }}
+                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold text-cyan-300 bg-cyan-500/10 hover:bg-cyan-500/20 border border-cyan-500/30 transition cursor-pointer"
+                                  >
+                                    <Plus className="w-3 h-3" />
+                                    เพิ่มช่าง ({assignedTechs.length}/3)
+                                  </button>
+                                )}
                               </div>
                             </td>
 
@@ -2564,8 +2838,8 @@ export const TBMPlanSchedulePage: React.FC<TBMPlanSchedulePageProps> = ({
                             </td>
                           </tr>
                         );
-                      })
-                  )}
+                      });
+                  })()}
                 </tbody>
               </table>
             </div>
@@ -2947,19 +3221,74 @@ export const TBMPlanSchedulePage: React.FC<TBMPlanSchedulePageProps> = ({
                 />
               </div>
 
-              <div>
-                <label className="block text-slate-300 font-semibold mb-1">
-                  ช่างผู้รับผิดชอบหลัก (Lead Technician):
-                </label>
-                <select
-                  value={scheduleTech}
-                  onChange={(e) => setScheduleTech(e.target.value)}
-                  className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white text-xs outline-none focus:border-indigo-500"
-                >
-                  {technicians.map(tech => (
-                    <option key={tech} value={tech}>{tech}</option>
-                  ))}
-                </select>
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <label className="block text-slate-300 font-semibold">
+                    ช่างผู้รับผิดชอบ (สูงสุด 3 คน):
+                  </label>
+                  <span className="text-[11px] font-mono text-cyan-400 font-bold">
+                    {scheduleTechs.length}/3 คน
+                  </span>
+                </div>
+                <div className="space-y-2">
+                  {scheduleTechs.map((techName, idx) => {
+                    const otherSelected = scheduleTechs.filter((_, i) => i !== idx);
+                    const availableOptions = Array.from(
+                      new Set([techName, ...technicians.filter(t => !otherSelected.includes(t))])
+                    );
+                    return (
+                      <div key={`modal-tech-${idx}`} className="flex items-center gap-2">
+                        <span
+                          className={`px-2 py-1.5 rounded-lg text-[10px] font-bold whitespace-nowrap border ${
+                            idx === 0
+                              ? 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30'
+                              : 'bg-slate-800 text-slate-300 border-slate-700'
+                          }`}
+                        >
+                          {idx === 0 ? 'ช่างหลัก' : `ช่างร่วม ${idx + 1}`}
+                        </span>
+                        <select
+                          value={techName}
+                          onChange={(e) => {
+                            const updated = [...scheduleTechs];
+                            updated[idx] = e.target.value;
+                            setScheduleTechs(updated);
+                          }}
+                          className="flex-1 px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white text-xs outline-none focus:border-indigo-500"
+                        >
+                          {availableOptions.map(tech => (
+                            <option key={tech} value={tech}>{tech}</option>
+                          ))}
+                        </select>
+                        {idx > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setScheduleTechs(prev => prev.filter((_, i) => i !== idx))}
+                            className="p-2 text-slate-400 hover:text-rose-400 hover:bg-rose-500/10 rounded-lg border border-slate-800 transition cursor-pointer"
+                            title="ลบช่างคนนี้ออก"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+                {scheduleTechs.length < 3 && technicians.some(t => !scheduleTechs.includes(t)) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const nextAvailable = technicians.find(t => !scheduleTechs.includes(t));
+                      if (nextAvailable) {
+                        setScheduleTechs(prev => [...prev, nextAvailable].slice(0, 3));
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 text-xs font-semibold transition cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    เพิ่มช่างผู้รับผิดชอบ ({scheduleTechs.length}/3)
+                  </button>
+                )}
               </div>
 
               <div>
@@ -3272,17 +3601,62 @@ export const TBMPlanSchedulePage: React.FC<TBMPlanSchedulePageProps> = ({
                   <span>สร้างงานนัดหมายเข้าตารางช่างทันทีสำหรับเดือนที่เลือก</span>
                 </label>
                 {autoScheduleOnCreate && (
-                  <div className="pl-6 pt-1 flex items-center gap-2">
-                    <span className="text-slate-400 shrink-0">ช่างผู้รับผิดชอบ:</span>
-                    <select
-                      value={autoScheduleTech}
-                      onChange={(e) => setAutoScheduleTech(e.target.value)}
-                      className="px-2.5 py-1 bg-slate-950 border border-slate-700 rounded-lg text-white text-xs outline-none focus:border-indigo-500"
-                    >
-                      {technicians.map(t => (
-                        <option key={t} value={t}>{t}</option>
-                      ))}
-                    </select>
+                  <div className="pl-6 pt-1 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-400">ช่างผู้รับผิดชอบ (สูงสุด 3 คน):</span>
+                      <span className="text-[11px] font-mono text-cyan-400">{autoScheduleTechs.length}/3 คน</span>
+                    </div>
+                    <div className="space-y-1.5">
+                      {autoScheduleTechs.map((techName, idx) => {
+                        const otherSelected = autoScheduleTechs.filter((_, i) => i !== idx);
+                        const availableOptions = Array.from(
+                          new Set([techName, ...technicians.filter(t => !otherSelected.includes(t))])
+                        );
+                        return (
+                          <div key={`auto-tech-${idx}`} className="flex items-center gap-2">
+                            <span className="text-[10px] font-mono text-slate-400 w-5 text-center">#{idx + 1}</span>
+                            <select
+                              value={techName}
+                              onChange={(e) => {
+                                const updated = [...autoScheduleTechs];
+                                updated[idx] = e.target.value;
+                                setAutoScheduleTechs(updated);
+                              }}
+                              className="flex-1 px-2.5 py-1 bg-slate-950 border border-slate-700 rounded-lg text-white text-xs outline-none focus:border-indigo-500"
+                            >
+                              {availableOptions.map(t => (
+                                <option key={t} value={t}>{t}</option>
+                              ))}
+                            </select>
+                            {idx > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setAutoScheduleTechs(prev => prev.filter((_, i) => i !== idx))}
+                                className="p-1 text-slate-400 hover:text-rose-400 rounded cursor-pointer"
+                                title="ลบช่างออก"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                    {autoScheduleTechs.length < 3 && technicians.some(t => !autoScheduleTechs.includes(t)) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const nextAvailable = technicians.find(t => !autoScheduleTechs.includes(t));
+                          if (nextAvailable) {
+                            setAutoScheduleTechs(prev => [...prev, nextAvailable].slice(0, 3));
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 text-[11px] font-semibold transition cursor-pointer"
+                      >
+                        <Plus className="w-3 h-3" />
+                        เพิ่มช่าง ({autoScheduleTechs.length}/3)
+                      </button>
+                    )}
                   </div>
                 )}
               </div>

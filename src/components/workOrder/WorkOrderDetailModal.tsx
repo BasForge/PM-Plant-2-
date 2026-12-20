@@ -25,15 +25,17 @@ interface WorkOrderDetailModalProps {
 }
 
 export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
-  workOrder,
+  workOrder: workOrderProp,
   isOpen,
   onClose,
   onEdit,
   onDelete
 }) => {
   const { 
+    workOrders,
     releaseWorkOrder, 
-    closeWorkOrder, 
+    closeWorkOrder,
+    updateWorkOrderParts,
     currentUser, 
     spareParts, 
     repairs, 
@@ -41,7 +43,14 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
     setActivePage
   } = useApp();
 
+  // Always read live Work Order from context so edits refresh immediately
+  const workOrder = useMemo(
+    () => (workOrderProp ? workOrders.find(w => w.id === workOrderProp.id) || workOrderProp : null),
+    [workOrderProp, workOrders]
+  );
+
   const [activeTab, setActiveTab] = useState<'details' | 'handover' | 'print'>('details');
+  const [isEditingParts, setIsEditingParts] = useState<boolean>(false);
 
   // Handover form states
   const [actualDurationMins, setActualDurationMins] = useState<number>(60);
@@ -134,7 +143,9 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
 
     setSaveToKnowledge(workOrder.sourceType === 'BREAKDOWN');
     setKnowledgeType(workOrder.sourceType === 'BREAKDOWN' ? 'WHY_WHY' : 'TROUBLESHOOTING');
-  }, [workOrder, isOpen]);
+    setIsEditingParts(false);
+    setReleaseFeedback(null);
+  }, [workOrder?.id, isOpen]);
 
   // When subsystem changes, auto-set symptomCode to first in subsystem
   const availableSymptoms = useMemo(() => {
@@ -169,14 +180,88 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
   };
 
   // Spare parts management helpers
+  const buildInitialPartsFromWO = (wo: WorkOrder): UsedPartItem[] => {
+    if (wo.actualPartsUsed && wo.actualPartsUsed.length > 0) {
+      return wo.actualPartsUsed.map(p => ({
+        ...p,
+        pricePerUnit: Number(p.pricePerUnit) || 0,
+        totalCost: p.totalCost !== undefined ? Number(p.totalCost) : (Number(p.quantity) || 0) * (Number(p.pricePerUnit) || 0)
+      }));
+    }
+    if (wo.requiresParts && wo.requiredParts && wo.requiredParts.length > 0) {
+      return wo.requiredParts.map(rp => {
+        const foundSp = spareParts.find(s => s.id === rp.partId);
+        const unitPrice = rp.unitCost ?? foundSp?.pricePerUnit ?? 0;
+        return {
+          partId: rp.partId,
+          partName: rp.partName,
+          quantity: rp.quantityRequired,
+          pricePerUnit: unitPrice,
+          totalCost: rp.quantityRequired * unitPrice,
+          unit: foundSp?.unit || 'ชิ้น'
+        };
+      });
+    }
+    return [];
+  };
+
+  const handleStartEditParts = () => {
+    setUsedPartsList(buildInitialPartsFromWO(workOrder));
+    setIsEditingParts(true);
+    setReleaseFeedback(null);
+  };
+
+  const handleCancelEditParts = () => {
+    setUsedPartsList(buildInitialPartsFromWO(workOrder));
+    setIsEditingParts(false);
+  };
+
+  const handleSaveEditedParts = () => {
+    const cleaned = usedPartsList
+      .filter(p => Number(p.quantity) > 0)
+      .map(p => {
+        const qty = Math.max(1, Number(p.quantity) || 1);
+        const price = Math.max(0, Number(p.pricePerUnit) || 0);
+        return {
+          ...p,
+          quantity: qty,
+          pricePerUnit: price,
+          totalCost: Math.round(qty * price * 100) / 100
+        };
+      });
+    updateWorkOrderParts(workOrder.id, cleaned);
+    setUsedPartsList(cleaned);
+    setIsEditingParts(false);
+    const savedTotal = cleaned.reduce((sum, p) => sum + p.totalCost, 0);
+    setReleaseFeedback({
+      success: true,
+      message: `บันทึกรายการและราคาอะไหล่เรียบร้อยแล้ว (${cleaned.length} รายการ • มูลค่ารวม ฿${savedTotal.toLocaleString()} บาท)`
+    });
+  };
+
   const handleUpdatePartQty = (partId: string, newQty: number) => {
     const validQty = Math.max(0, newQty);
     setUsedPartsList(prev => prev.map(p => {
       if (p.partId === partId) {
+        const price = Number(p.pricePerUnit) || 0;
         return {
           ...p,
           quantity: validQty,
-          totalCost: validQty * (p.pricePerUnit || 0)
+          totalCost: Math.round(validQty * price * 100) / 100
+        };
+      }
+      return p;
+    }));
+  };
+
+  const handleUpdatePartPrice = (partId: string, newPrice: number) => {
+    const validPrice = Math.max(0, Number.isFinite(newPrice) ? newPrice : 0);
+    setUsedPartsList(prev => prev.map(p => {
+      if (p.partId === partId) {
+        return {
+          ...p,
+          pricePerUnit: validPrice,
+          totalCost: Math.round((Number(p.quantity) || 0) * validPrice * 100) / 100
         };
       }
       return p;
@@ -572,27 +657,179 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
                     </div>
                   )}
 
-                  {/* Consumed parts in closed work order */}
-                  {workOrder.actualPartsUsed && workOrder.actualPartsUsed.length > 0 && (
-                    <div className="text-xs">
-                      <div className="flex items-center justify-between text-slate-400 mb-1 font-bold">
-                        <span>📦 อะไหล่ที่เบิกใช้จริงและตัดสต็อกแล้ว ({workOrder.actualPartsUsed.length} รายการ):</span>
+                  {/* Consumed parts in closed work order (editable prices, qty, add/remove) */}
+                  <div className="text-xs space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-slate-400 font-bold">
+                      <span>
+                        📦 อะไหล่ที่เบิกใช้จริงและตัดสต็อกแล้ว ({(isEditingParts ? usedPartsList : (workOrder.actualPartsUsed || [])).length} รายการ):
+                      </span>
+                      <div className="flex items-center gap-2 flex-wrap">
                         <span className="text-emerald-400 font-mono">
-                          มูลค่ารวม: ฿{(workOrder.totalPartsCost || 0).toLocaleString()} บาท
+                          มูลค่ารวม: ฿{(isEditingParts ? totalPartsCost : (workOrder.totalPartsCost ?? (workOrder.actualPartsUsed || []).reduce((s, ap) => s + (ap.totalCost || (ap.quantity * (ap.pricePerUnit || 0))), 0))).toLocaleString()} บาท
                         </span>
-                      </div>
-                      <div className="bg-slate-950/60 rounded-lg border border-slate-800 p-2 space-y-1">
-                        {workOrder.actualPartsUsed.map((ap, idx) => (
-                          <div key={idx} className="flex items-center justify-between text-[11px] py-1 border-b border-slate-800/50 last:border-none">
-                            <span className="text-slate-300 font-medium">{ap.partName}</span>
-                            <span className="font-mono text-slate-400">
-                              {ap.quantity} {ap.unit || 'ชิ้น'} × ฿{(ap.pricePerUnit || 0).toLocaleString()} = <strong className="text-amber-400">฿{(ap.totalCost || (ap.quantity * (ap.pricePerUnit || 0))).toLocaleString()}</strong>
-                            </span>
-                          </div>
-                        ))}
+                        {!isEditingParts && (
+                          <button
+                            type="button"
+                            onClick={handleStartEditParts}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/40 text-[11px] font-bold transition cursor-pointer"
+                          >
+                            <Edit3 size={12} />
+                            <span>แก้ไขราคา / เพิ่ม-ลดอะไหล่</span>
+                          </button>
+                        )}
                       </div>
                     </div>
-                  )}
+
+                    {isEditingParts ? (
+                      <div className="bg-slate-950/85 rounded-xl border border-amber-500/40 p-3 space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800">
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setShowAddPartModal(true)}
+                              className="px-2.5 py-1 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 border border-cyan-500/40 text-[11px] font-bold flex items-center gap-1 transition cursor-pointer"
+                            >
+                              <Plus size={12} />
+                              <span>เบิกจากคลัง</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setShowAddCustomPart(true)}
+                              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer"
+                            >
+                              <Plus size={12} />
+                              <span>อะไหล่นอกคลัง</span>
+                            </button>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={handleCancelEditParts}
+                              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-semibold transition cursor-pointer"
+                            >
+                              ยกเลิก
+                            </button>
+                            <button
+                              type="button"
+                              onClick={handleSaveEditedParts}
+                              className="px-3 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-[11px] font-black flex items-center gap-1 transition cursor-pointer"
+                            >
+                              <Check size={13} className="stroke-[3]" />
+                              <span>บันทึกการเปลี่ยนแปลง</span>
+                            </button>
+                          </div>
+                        </div>
+
+                        {usedPartsList.length === 0 ? (
+                          <div className="py-4 text-center text-[11px] text-slate-500">
+                            ไม่มีรายการอะไหล่ — กด &quot;เบิกจากคลัง&quot; หรือ &quot;อะไหล่นอกคลัง&quot; เพื่อเพิ่มรายการ
+                          </div>
+                        ) : (
+                          <div className="space-y-2">
+                            {usedPartsList.map(ap => {
+                              const lineTotal = Math.round((Number(ap.quantity) || 0) * (Number(ap.pricePerUnit) || 0) * 100) / 100;
+                              return (
+                                <div
+                                  key={ap.partId}
+                                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-2 rounded-lg bg-slate-900/90 border border-slate-800"
+                                >
+                                  <div className="min-w-0 flex-1">
+                                    <div className="font-semibold text-white text-xs truncate">{ap.partName}</div>
+                                    <div className="text-[10px] text-slate-400 font-mono">
+                                      {ap.isCustom ? 'อะไหล่นอกคลัง' : `รหัส: ${ap.partId}`}
+                                    </div>
+                                  </div>
+
+                                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                    {/* Qty +/- */}
+                                    <div className="flex items-center gap-1">
+                                      <button
+                                        type="button"
+                                        onClick={() => handleUpdatePartQty(ap.partId, Math.max(1, ap.quantity - 1))}
+                                        className="w-6 h-6 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold flex items-center justify-center cursor-pointer"
+                                        title="ลดจำนวน"
+                                      >
+                                        -
+                                      </button>
+                                      <input
+                                        type="number"
+                                        min={1}
+                                        value={ap.quantity}
+                                        onChange={(e) => handleUpdatePartQty(ap.partId, Math.max(1, parseInt(e.target.value, 10) || 1))}
+                                        className="w-14 px-1.5 py-1 rounded bg-slate-950 border border-slate-700 text-center font-mono font-bold text-white text-xs"
+                                      />
+                                      <button
+                                        type="button"
+                                        onClick={() => handleUpdatePartQty(ap.partId, ap.quantity + 1)}
+                                        className="w-6 h-6 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold flex items-center justify-center cursor-pointer"
+                                        title="เพิ่มจำนวน"
+                                      >
+                                        +
+                                      </button>
+                                      <span className="text-[10px] text-slate-400">{ap.unit || 'ชิ้น'}</span>
+                                    </div>
+
+                                    <span className="text-slate-500">×</span>
+
+                                    {/* Editable Unit Price */}
+                                    <div className="flex items-center gap-1 bg-slate-950 border border-amber-500/40 rounded-lg px-2 py-0.5">
+                                      <span className="text-amber-400 font-mono font-bold text-xs">฿</span>
+                                      <input
+                                        type="number"
+                                        min={0}
+                                        step="any"
+                                        value={ap.pricePerUnit ?? 0}
+                                        onChange={(e) => handleUpdatePartPrice(ap.partId, parseFloat(e.target.value) || 0)}
+                                        className="w-20 bg-transparent text-right font-mono font-bold text-white text-xs outline-none"
+                                        title="แก้ไขราคาต่อหน่วย (บาท)"
+                                      />
+                                    </div>
+
+                                    <span className="font-mono font-bold text-amber-400 min-w-[74px] text-right">
+                                      = ฿{lineTotal.toLocaleString()}
+                                    </span>
+
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRemovePart(ap.partId)}
+                                      className="p-1.5 rounded-lg text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 transition cursor-pointer"
+                                      title="ลบรายการอะไหล่นี้"
+                                    >
+                                      <Trash size={14} />
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        <div className="pt-1.5 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+                          <span>ระบบจะปรับยอดสต็อกตามส่วนต่างและอัปเดตประวัติการซ่อมให้อัตโนมัติ</span>
+                          <span className="font-mono font-black text-emerald-400 text-xs">
+                            ยอดรวมใหม่: ฿{totalPartsCost.toLocaleString()} บาท
+                          </span>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="bg-slate-950/60 rounded-lg border border-slate-800 p-2 space-y-1">
+                        {(!workOrder.actualPartsUsed || workOrder.actualPartsUsed.length === 0) ? (
+                          <div className="text-center text-[11px] text-slate-500 py-2">
+                            ยังไม่มีรายการอะไหล่ในใบงานนี้ (กดปุ่ม &quot;แก้ไขราคา / เพิ่ม-ลดอะไหล่&quot; เพื่อเพิ่มรายการได้)
+                          </div>
+                        ) : (
+                          workOrder.actualPartsUsed.map((ap, idx) => (
+                            <div key={ap.partId || idx} className="flex items-center justify-between text-[11px] py-1 border-b border-slate-800/50 last:border-none">
+                              <span className="text-slate-300 font-medium">{ap.partName}</span>
+                              <span className="font-mono text-slate-400">
+                                {ap.quantity} {ap.unit || 'ชิ้น'} × ฿{(ap.pricePerUnit || 0).toLocaleString()} = <strong className="text-amber-400">฿{(ap.totalCost || (ap.quantity * (ap.pricePerUnit || 0))).toLocaleString()}</strong>
+                              </span>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    )}
+                  </div>
 
                   {workOrder.savedToKnowledge && (
                     <div className="p-2.5 bg-cyan-950/40 border border-cyan-500/30 rounded-lg flex items-center justify-between text-xs">
@@ -711,46 +948,184 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
                 symptoms={workOrder.description || workOrder.title}
               />
 
-              {/* Spare Parts List Table (Kitting) */}
-              {!isClosed && workOrder.requiresParts && workOrder.requiredParts && workOrder.requiredParts.length > 0 && (
+              {/* Spare Parts List Table (Kitting) - Editable even before closing */}
+              {!isClosed && (
                 <div className="space-y-2">
-                  <h4 className="text-xs font-bold text-slate-300 uppercase tracking-wider flex items-center gap-1.5">
-                    <Package size={14} className="text-cyan-400" />
-                    <span>รายการอะไหล่สำรองที่จัดเตรียม (Parts Kitting List)</span>
-                  </h4>
-
-                  <div className="border border-slate-800 rounded-xl overflow-hidden text-xs">
-                    <table className="w-full text-left">
-                      <thead className="bg-slate-900/90 text-slate-400 font-bold border-b border-slate-800">
-                        <tr>
-                          <th className="py-2.5 px-3">รหัสอะไหล่</th>
-                          <th className="py-2.5 px-3">ชื่ออะไหล่</th>
-                          <th className="py-2.5 px-3 text-center">จำนวนที่ใช้</th>
-                          <th className="py-2.5 px-3 text-center">คงคลัง</th>
-                          <th className="py-2.5 px-3 text-center">สถานะความพร้อม</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-800 text-slate-300">
-                        {workOrder.requiredParts.map(p => (
-                          <tr key={p.partId} className="hover:bg-slate-900/40">
-                            <td className="py-2.5 px-3 font-mono font-bold text-cyan-400">{p.partCode}</td>
-                            <td className="py-2.5 px-3 font-medium text-white">{p.partName}</td>
-                            <td className="py-2.5 px-3 text-center font-mono font-bold text-white">{p.quantityRequired}</td>
-                            <td className="py-2.5 px-3 text-center font-mono text-slate-400">{p.quantityAvailable}</td>
-                            <td className="py-2.5 px-3 text-center">
-                              <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                                p.isAvailable
-                                  ? 'bg-emerald-950 text-emerald-300 border border-emerald-500/30'
-                                  : 'bg-rose-950 text-rose-300 border border-rose-500/30'
-                              }`}>
-                                {p.isAvailable ? '🟢 พร้อมเบิก' : '🔴 ขาดสต็อก'}
-                              </span>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h4 className="text-xs font-bold text-slate-300 uppercase tracking-wider flex items-center gap-1.5">
+                      <Package size={14} className="text-cyan-400" />
+                      <span>รายการอะไหล่สำรองที่จัดเตรียม (Parts Kitting List)</span>
+                    </h4>
+                    {!isEditingParts ? (
+                      <button
+                        type="button"
+                        onClick={handleStartEditParts}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/40 text-[11px] font-bold transition cursor-pointer"
+                      >
+                        <Edit3 size={12} />
+                        <span>แก้ไขราคา / เพิ่ม-ลดอะไหล่</span>
+                      </button>
+                    ) : (
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <button
+                          type="button"
+                          onClick={() => setShowAddPartModal(true)}
+                          className="px-2.5 py-1 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 border border-cyan-500/40 text-[11px] font-bold flex items-center gap-1 transition cursor-pointer"
+                        >
+                          <Plus size={12} />
+                          <span>เบิกจากคลัง</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowAddCustomPart(true)}
+                          className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer"
+                        >
+                          <Plus size={12} />
+                          <span>อะไหล่นอกคลัง</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleCancelEditParts}
+                          className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-semibold transition cursor-pointer"
+                        >
+                          ยกเลิก
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleSaveEditedParts}
+                          className="px-3 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-[11px] font-black flex items-center gap-1 transition cursor-pointer"
+                        >
+                          <Check size={13} className="stroke-[3]" />
+                          <span>บันทึกอะไหล่</span>
+                        </button>
+                      </div>
+                    )}
                   </div>
+
+                  {isEditingParts ? (
+                    <div className="bg-slate-950/85 rounded-xl border border-amber-500/40 p-3 space-y-2">
+                      {usedPartsList.length === 0 ? (
+                        <div className="py-4 text-center text-xs text-slate-500">
+                          ไม่มีรายการอะไหล่ — กด &quot;เบิกจากคลัง&quot; หรือ &quot;อะไหล่นอกคลัง&quot; เพื่อเพิ่มรายการ
+                        </div>
+                      ) : (
+                        usedPartsList.map(ap => {
+                          const lineTotal = Math.round((Number(ap.quantity) || 0) * (Number(ap.pricePerUnit) || 0) * 100) / 100;
+                          return (
+                            <div
+                              key={ap.partId}
+                              className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-2 rounded-lg bg-slate-900/90 border border-slate-800 text-xs"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="font-semibold text-white truncate">{ap.partName}</div>
+                                <div className="text-[10px] text-slate-400 font-mono">
+                                  {ap.isCustom ? 'อะไหล่นอกคลัง' : `รหัส: ${ap.partId}`}
+                                </div>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                <div className="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleUpdatePartQty(ap.partId, Math.max(1, ap.quantity - 1))}
+                                    className="w-6 h-6 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold flex items-center justify-center cursor-pointer"
+                                  >
+                                    -
+                                  </button>
+                                  <input
+                                    type="number"
+                                    min={1}
+                                    value={ap.quantity}
+                                    onChange={(e) => handleUpdatePartQty(ap.partId, Math.max(1, parseInt(e.target.value, 10) || 1))}
+                                    className="w-14 px-1.5 py-1 rounded bg-slate-950 border border-slate-700 text-center font-mono font-bold text-white text-xs"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => handleUpdatePartQty(ap.partId, ap.quantity + 1)}
+                                    className="w-6 h-6 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold flex items-center justify-center cursor-pointer"
+                                  >
+                                    +
+                                  </button>
+                                  <span className="text-[10px] text-slate-400">{ap.unit || 'ชิ้น'}</span>
+                                </div>
+                                <span className="text-slate-500">×</span>
+                                <div className="flex items-center gap-1 bg-slate-950 border border-amber-500/40 rounded-lg px-2 py-0.5">
+                                  <span className="text-amber-400 font-mono font-bold">฿</span>
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    step="any"
+                                    value={ap.pricePerUnit ?? 0}
+                                    onChange={(e) => handleUpdatePartPrice(ap.partId, parseFloat(e.target.value) || 0)}
+                                    className="w-20 bg-transparent text-right font-mono font-bold text-white text-xs outline-none"
+                                  />
+                                </div>
+                                <span className="font-mono font-bold text-amber-400 min-w-[74px] text-right">
+                                  = ฿{lineTotal.toLocaleString()}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => handleRemovePart(ap.partId)}
+                                  className="p-1.5 rounded-lg text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 transition cursor-pointer"
+                                >
+                                  <Trash size={14} />
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })
+                      )}
+                      <div className="pt-1.5 border-t border-slate-800 flex items-center justify-between text-xs">
+                        <span className="text-slate-400">ยอดรวมประมาณการค่าอะไหล่:</span>
+                        <span className="font-mono font-black text-amber-400">฿{totalPartsCost.toLocaleString()} บาท</span>
+                      </div>
+                    </div>
+                  ) : workOrder.requiresParts && workOrder.requiredParts && workOrder.requiredParts.length > 0 ? (
+                    <div className="border border-slate-800 rounded-xl overflow-hidden text-xs">
+                      <table className="w-full text-left">
+                        <thead className="bg-slate-900/90 text-slate-400 font-bold border-b border-slate-800">
+                          <tr>
+                            <th className="py-2.5 px-3">รหัสอะไหล่</th>
+                            <th className="py-2.5 px-3">ชื่ออะไหล่</th>
+                            <th className="py-2.5 px-3 text-center">จำนวนที่ใช้</th>
+                            <th className="py-2.5 px-3 text-right">ราคา/หน่วย</th>
+                            <th className="py-2.5 px-3 text-right">รวมเงิน</th>
+                            <th className="py-2.5 px-3 text-center">คงคลัง</th>
+                            <th className="py-2.5 px-3 text-center">สถานะความพร้อม</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-800 text-slate-300">
+                          {workOrder.requiredParts.map(p => {
+                            const sp = spareParts.find(s => s.id === p.partId);
+                            const unitCost = p.unitCost ?? sp?.pricePerUnit ?? 0;
+                            const rowCost = unitCost * p.quantityRequired;
+                            return (
+                              <tr key={p.partId} className="hover:bg-slate-900/40">
+                                <td className="py-2.5 px-3 font-mono font-bold text-cyan-400">{p.partCode}</td>
+                                <td className="py-2.5 px-3 font-medium text-white">{p.partName}</td>
+                                <td className="py-2.5 px-3 text-center font-mono font-bold text-white">{p.quantityRequired}</td>
+                                <td className="py-2.5 px-3 text-right font-mono text-slate-300">฿{unitCost.toLocaleString()}</td>
+                                <td className="py-2.5 px-3 text-right font-mono font-bold text-amber-400">฿{rowCost.toLocaleString()}</td>
+                                <td className="py-2.5 px-3 text-center font-mono text-slate-400">{p.quantityAvailable}</td>
+                                <td className="py-2.5 px-3 text-center">
+                                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                    p.isAvailable
+                                      ? 'bg-emerald-950 text-emerald-300 border border-emerald-500/30'
+                                      : 'bg-rose-950 text-rose-300 border border-rose-500/30'
+                                  }`}>
+                                    {p.isAvailable ? '🟢 พร้อมเบิก' : '🔴 ขาดสต็อก'}
+                                  </span>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : (
+                    <div className="bg-slate-950/60 border border-dashed border-slate-800 p-3 rounded-xl text-center text-xs text-slate-500">
+                      ยังไม่มีรายการอะไหล่ในใบงานนี้ — กด &quot;แก้ไขราคา / เพิ่ม-ลดอะไหล่&quot; เพื่อเพิ่มรายการ
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1097,26 +1472,56 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
                     </h3>
                   </div>
 
-                  {!isClosed && (
-                    <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    {(!isClosed || isEditingParts) ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setShowAddPartModal(true)}
+                          className="px-2.5 py-1 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 border border-cyan-500/40 text-[11px] font-bold flex items-center gap-1 transition cursor-pointer"
+                        >
+                          <Plus size={13} />
+                          <span>เบิกจากคลัง</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowAddCustomPart(true)}
+                          className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-medium flex items-center gap-1 transition cursor-pointer"
+                        >
+                          <Plus size={13} />
+                          <span>อะไหล่นอกคลัง</span>
+                        </button>
+                        {isClosed && isEditingParts && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={handleCancelEditParts}
+                              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-semibold transition cursor-pointer"
+                            >
+                              ยกเลิก
+                            </button>
+                            <button
+                              type="button"
+                              onClick={handleSaveEditedParts}
+                              className="px-3 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-[11px] font-black flex items-center gap-1 transition cursor-pointer"
+                            >
+                              <Check size={13} className="stroke-[3]" />
+                              <span>บันทึกอะไหล่</span>
+                            </button>
+                          </>
+                        )}
+                      </>
+                    ) : (
                       <button
                         type="button"
-                        onClick={() => setShowAddPartModal(true)}
-                        className="px-2.5 py-1 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 border border-cyan-500/40 text-[11px] font-bold flex items-center gap-1 transition cursor-pointer"
+                        onClick={handleStartEditParts}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/40 text-[11px] font-bold transition cursor-pointer"
                       >
-                        <Plus size={13} />
-                        <span>เบิกจากคลัง</span>
+                        <Edit3 size={12} />
+                        <span>แก้ไขราคา / เพิ่ม-ลดอะไหล่</span>
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => setShowAddCustomPart(true)}
-                        className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-medium flex items-center gap-1 transition cursor-pointer"
-                      >
-                        <Plus size={13} />
-                        <span>อะไหล่นอกคลัง</span>
-                      </button>
-                    </div>
-                  )}
+                    )}
+                  </div>
                 </div>
 
                 {/* Parts Table */}
@@ -1130,17 +1535,18 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
                       <thead className="bg-slate-950 text-slate-400 font-bold border-b border-slate-800">
                         <tr>
                           <th className="py-2 px-3">รายการอะไหล่</th>
-                          <th className="py-2 px-3 text-center">ราคาต่อหน่วย</th>
+                          <th className="py-2 px-3 text-center">ราคาต่อหน่วย (฿)</th>
                           <th className="py-2 px-3 text-center">จำนวนใช้จริง</th>
                           <th className="py-2 px-3 text-right">รวมเงิน (฿)</th>
-                          {!isClosed && <th className="py-2 px-2 text-center w-10">ลบ</th>}
+                          {(!isClosed || isEditingParts) && <th className="py-2 px-2 text-center w-10">ลบ</th>}
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-800/80 text-slate-300">
                         {usedPartsList.map(p => {
                           const stockItem = spareParts.find(s => s.id === p.partId);
                           const currentStock = stockItem ? stockItem.quantity : undefined;
-                          const isOverStock = currentStock !== undefined && p.quantity > currentStock;
+                          const isOverStock = !isClosed && currentStock !== undefined && p.quantity > currentStock;
+                          const canEditRow = !isClosed || isEditingParts;
 
                           return (
                             <tr key={p.partId} className="hover:bg-slate-950/40">
@@ -1158,18 +1564,33 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
                               </td>
 
                               <td className="py-2.5 px-3 text-center font-mono">
-                                ฿{(p.pricePerUnit || 0).toLocaleString()}
+                                {canEditRow ? (
+                                  <div className="inline-flex items-center gap-1 bg-slate-950 border border-amber-500/40 rounded-lg px-2 py-1">
+                                    <span className="text-amber-400 text-xs font-bold">฿</span>
+                                    <input
+                                      type="number"
+                                      min={0}
+                                      step="any"
+                                      value={p.pricePerUnit ?? 0}
+                                      onChange={(e) => handleUpdatePartPrice(p.partId, parseFloat(e.target.value) || 0)}
+                                      className="w-20 bg-transparent text-right font-mono font-bold text-white text-xs outline-none"
+                                      title="แก้ไขราคาต่อหน่วย (บาท)"
+                                    />
+                                  </div>
+                                ) : (
+                                  <span>฿{(p.pricePerUnit || 0).toLocaleString()}</span>
+                                )}
                               </td>
 
                               <td className="py-2.5 px-3 text-center">
-                                {isClosed ? (
+                                {!canEditRow ? (
                                   <span className="font-mono font-bold text-white">{p.quantity} {p.unit || 'ชิ้น'}</span>
                                 ) : (
                                   <div className="flex items-center justify-center gap-1.5">
                                     <button
                                       type="button"
-                                      onClick={() => handleUpdatePartQty(p.partId, p.quantity - 1)}
-                                      className="w-6 h-6 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold flex items-center justify-center text-xs"
+                                      onClick={() => handleUpdatePartQty(p.partId, Math.max(0, p.quantity - 1))}
+                                      className="w-6 h-6 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold flex items-center justify-center text-xs cursor-pointer"
                                     >
                                       -
                                     </button>
@@ -1183,7 +1604,7 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
                                     <button
                                       type="button"
                                       onClick={() => handleUpdatePartQty(p.partId, p.quantity + 1)}
-                                      className="w-6 h-6 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold flex items-center justify-center text-xs"
+                                      className="w-6 h-6 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold flex items-center justify-center text-xs cursor-pointer"
                                     >
                                       +
                                     </button>
@@ -1193,10 +1614,10 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
                               </td>
 
                               <td className="py-2.5 px-3 text-right font-mono font-bold text-amber-400">
-                                ฿{(p.totalCost || (p.quantity * (p.pricePerUnit || 0))).toLocaleString()}
+                                ฿{(Math.round((Number(p.quantity) || 0) * (Number(p.pricePerUnit) || 0) * 100) / 100).toLocaleString()}
                               </td>
 
-                              {!isClosed && (
+                              {canEditRow && (
                                 <td className="py-2.5 px-2 text-center">
                                   <button
                                     type="button"
@@ -1328,9 +1749,16 @@ export const WorkOrderDetailModal: React.FC<WorkOrderDetailModalProps> = ({
                       <div>
                         <strong className="text-white block">
                           📊 บันทึกประวัติซ่อมบำรุงและรายงาน Bad Actor อัตโนมัติ
+                          {workOrder.sourceType === 'PM' && (
+                            <span className="ml-2 inline-block px-2 py-0.5 rounded bg-blue-500/20 border border-blue-400/40 text-blue-300 text-[10px] font-bold">
+                              Shutdown (หยุดตามแผน)
+                            </span>
+                          )}
                         </strong>
                         <span className="text-[11px] text-slate-400">
-                          อัปเดตสถิติ MTBF/MTTR, Pareto 80/20 และการจัดอันดับเครื่องจักรวิกฤตแบบ Real-time
+                          {workOrder.sourceType === 'PM'
+                            ? 'งานจากแผน PM จะถูกบันทึกลงประวัติซ่อมเป็นประเภท Shutdown (หยุดตามแผน) โดยอัตโนมัติ ไม่นับเป็น Breakdown'
+                            : 'อัปเดตสถิติ MTBF/MTTR, Pareto 80/20 และการจัดอันดับเครื่องจักรวิกฤตแบบ Real-time'}
                         </span>
                       </div>
                     </label>

@@ -98,7 +98,7 @@ const LiveClockHeader: React.FC = React.memo(() => {
 function AppContent() {
   const { 
     currentUser, logout, isAdmin, canEdit, canDelete,
-    schedules, workRequests, workOrders, firebaseStatus, lastFirebaseSync, syncWithFirebaseNow,
+    schedules, workRequests, workOrders, firebaseStatus, lastFirebaseSync, syncWithFirebaseNow, retestFirebaseQuota,
     activePage, setActivePage,
     sidebarOpen, setSidebarOpen, toggleSidebar
   } = useApp();
@@ -421,7 +421,11 @@ function AppContent() {
             <button
               id="btn-cloud-firestore-sync"
               onClick={async () => {
-                await syncWithFirebaseNow();
+                if (firebaseStatus === 'quota-exceeded') {
+                  await retestFirebaseQuota();
+                } else {
+                  await syncWithFirebaseNow();
+                }
               }}
               className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs transition-all cursor-pointer shadow-md ${
                 firebaseStatus === 'connected'
@@ -438,7 +442,7 @@ function AppContent() {
                   : firebaseStatus === 'syncing'
                   ? 'กำลังซิงค์ข้อมูลกับ Cloud Firestore...'
                   : firebaseStatus === 'quota-exceeded'
-                  ? 'โควตาคลาวด์ฟรีรายวันเต็ม (20,000 writes/day) ระบบสลับใช้ Local Server อัตโนมัติ ปลอดภัย 100%'
+                  ? 'โควตาเขียนฟรีรายวันของ Cloud Firestore เต็ม (คลิกเพื่อทดสอบเชื่อมต่อและดึงข้อมูลจากคลาวด์ใหม่)'
                   : 'ออฟไลน์ / ใช้ฐานข้อมูลเครื่องนี้'
               } (คลิกเพื่อซิงค์ข้อมูลกับคลาวด์ทันที)`}
             >

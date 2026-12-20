@@ -1,156 +1,23 @@
 import { Machine, CD5Project, ImprovementProject, RepairLog, PMPlan, ScheduleItem } from '../types';
-import { CPRAM_PDF_MACHINES } from './cpramMachines';
-import { CPRAM_PDF_REPAIRS, ALL_INITIAL_REPAIRS } from './cpramRepairHistory';
-import { FQMS_SAMPLE_STEPS } from '../utils/pmExcelParser';
+import { ALL_INITIAL_REPAIRS } from './cpramRepairHistory';
+import {
+  PRELOADED_MACHINES_2569,
+  PRELOADED_PM_PLANS_2569,
+  PRELOADED_SCHEDULES_2569
+} from './pmPlan2569';
 
-export const PRELOADED_MACHINES: Machine[] = CPRAM_PDF_MACHINES;
-
+export const PRELOADED_MACHINES: Machine[] = PRELOADED_MACHINES_2569;
 
 export const PRELOADED_TECHNICIANS: string[] = [
+  "สุวิทย์", "ทนิด",
   "ช่างอุ้ย", "ช่างโอเว่น", "ช่างปอ", "ช่างเซฟ", "ช่างแบ้ง",
   "ช่างเฟิส", "ช่างเกื้อ", "ช่างเทค", "ช่างแทน", "ช่างเอ๊ดดี้",
   "ช่างเต้ย", "ช่างโจ", "ช่างปุ๊ก", "ช่างต้อย", "ช่างคีน",
   "ช่างเหน่ง", "ช่างบิ๊ก"
 ];
 
-// Some sample mock data to make first-time loading feel fully-featured and live instantly
-export const PRELOADED_PM_PLANS = [
-  {
-    id: "plan-pm-rim01",
-    machineId: "RIM01",
-    title: "ตรวจเช็คชุดเกียร์ขับและลูกปืนเพลาผสมข้าว (Rice Mixer Gearbox & Bearing)",
-    frequency: "ราย 3 เดือน",
-    intervalDays: 90,
-    category: "Mechanical",
-    steps: [
-      { title: "หยุดเครื่อง ดับเบรคเกอร์ และทำ LOTO ป้องกันการเริ่มเดินเครื่อง", stdTime: 10 },
-      { title: "ตรวจเช็คระดับน้ำมันเกียร์และจุดรั่วซึมรอบซีลเพลา", stdTime: 20 },
-      { title: "ตรวจสอบใบกวนผสมข้าว และทำความสะอาดคราบแป้ง", stdTime: 15 },
-      { title: "ตรวจเช็คกระแสไฟฟ้ามอเตอร์และทดสอบเดินเครื่องวัดอุณหภูมิ", stdTime: 15 }
-    ],
-    spareParts: "น้ำมันเกียร์สังเคราะห์ Food Grade, ซีลยางเพลา NBR",
-    ttm: 60,
-    targetMonths: [3, 6, 9, 12]
-  },
-  {
-    id: "plan-pm-rim02",
-    machineId: "RIM02",
-    title: "ตรวจเช็คระบบสายพานและจาระบีเพลาขับ (Spindle Lubrication & Belt Inspection)",
-    frequency: "ราย 6 เดือน",
-    intervalDays: 180,
-    category: "Lubrication",
-    steps: [
-      { title: "ตรวจสอบความตึงสายพานขับสปินเดิลและระยะฟรี", stdTime: 20 },
-      { title: "อัดจาระบีสังเคราะห์ชุดลูกปืนลิเนียร์ไกด์และบอลสกรู", stdTime: 30 },
-      { title: "ตรวจเช็คระดับแรงดันน้ำมันหล่อลื่นและระบบ Coolant", stdTime: 20 },
-      { title: "Calibrate Backlash แกน X, Y, Z", stdTime: 20 }
-    ],
-    spareParts: "จาระบี LHL-X100-7, กรองน้ำมันไฮดรอลิก",
-    ttm: 90,
-    targetMonths: [6, 12]
-  },
-  {
-    id: "plan-pm-bch01",
-    machineId: "BCH01",
-    title: "ล้างคอนเดนเซอร์ & เช็คสารทำความเย็นประจำปี (Condenser Cleaning & Refrigerant Overhaul)",
-    frequency: "รายปี",
-    intervalDays: 365,
-    category: "Mechanical",
-    steps: [
-      { title: "ล้างทำความสะอาดแผงคอนเดนเซอร์ด้วยน้ำยาเฉพาะทาง", stdTime: 45 },
-      { title: "ตรวจสอบแรงดันสารทำความเย็น R-134a และตรวจหารอยรั่วซึม", stdTime: 30 },
-      { title: "ตรวจวัดค่าความเป็นฉนวนมอเตอร์คอมเพรสเซอร์ (Megger Test)", stdTime: 20 },
-      { title: "ทดสอบระบบความปลอดภัย High/Low Pressure Cut-out", stdTime: 25 }
-    ],
-    spareParts: "น้ำยาล้างคอนเดนเซอร์, ซีลโอริงเกจวัด, สารทำความเย็น R-134a",
-    ttm: 120,
-    targetMonths: [12]
-  },
-  {
-    id: "plan-pm-pmp05",
-    machineId: "PMP-005",
-    title: "ตรวจเช็คระบบซีลกลไก & ลูกปืนปั๊มน้ำ (Mechanical Seal & Bearing Check)",
-    frequency: "รายเดือน",
-    intervalDays: 30,
-    category: "Mechanical",
-    steps: [
-      { title: "ตรวจเช็คการรั่วซึมของแมคคานิคอลซีล (Mechanical Seal)", stdTime: 10 },
-      { title: "ตรวจวัดระดับการสั่นสะเทือน (Vibration) และอุณหภูมิลูกปืน", stdTime: 15 },
-      { title: "ตรวจสอบกระแสไฟฟ้ามอเตอร์และแรงดันจ่ายหน้าปั๊ม (Pressure Gauge)", stdTime: 10 },
-      { title: "หยอดน้ำมันหล่อลื่นและเช็คจุดยึดฐานรอง", stdTime: 10 }
-    ],
-    spareParts: "แมคคานิคอลซีล CR-32, จาระบีทนน้ำ",
-    ttm: 45,
-    targetMonths: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
-  },
-  {
-    id: "plan-pm-01",
-    machineId: "RIM01",
-    title: "ตรวจสภาพและทำความสะอาด Rice Mixer ประจำสัปดาห์",
-    frequency: "รายสัปดาห์",
-    intervalDays: 7,
-    category: "Sanitation",
-    steps: [
-      { title: "ตรวจสอบใบกวนและจุดยึด", stdTime: 15 },
-      { title: "ทำความสะอาดหัวฉีดน้ำส้มสายชู", stdTime: 10 },
-      { title: "ตรวจสอบระบบขับเคลื่อนและเฟืองเกียร์", stdTime: 20 }
-    ],
-    spareParts: "น้ำมันหล่อลื่นเกรดอาหาร NSF-H1",
-    ttm: 45,
-    targetMonths: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
-  },
-  {
-    id: "plan-pm-02",
-    machineId: "VAC01",
-    title: "ตรวจสอบระบบสุญญากาศและซีลยางประตู",
-    frequency: "รายเดือน",
-    intervalDays: 30,
-    category: "Pneumatic",
-    steps: [
-      { title: "ตรวจวัดประสิทธิภาพปั๊มสุญญากาศ", stdTime: 30 },
-      { title: "ตรวจสอบความตึงและการล้าของซีลยาง", stdTime: 15 },
-      { title: "ตรวจเช็ควาล์วควบคุมแรงดันลม", stdTime: 15 }
-    ],
-    spareParts: "ซีลยางขอบประตู VAC01, น้ำมันแวคคั่มปั๊ม",
-    ttm: 60,
-    targetMonths: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
-  },
-  {
-    id: "plan-pm-03",
-    machineId: "FFS01",
-    title: "ตรวจเช็คชุดฮีตเตอร์และใบมีดตัดซองสไลด์",
-    frequency: "รายสัปดาห์",
-    intervalDays: 7,
-    category: "Electrical",
-    steps: [
-      { title: "ตรวจสอบอุณหภูมิฮีตเตอร์และสายไฟ", stdTime: 15 },
-      { title: "ทดลองความคมของใบมีดตัดสไลด์", stdTime: 15 }
-    ],
-    spareParts: "ใบมีดเตเปอร์คัตเตอร์, ลวดความร้อนสำรอง",
-    ttm: 30,
-    targetMonths: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
-  },
-  {
-    id: "plan-pm-ats01-fqms",
-    machineId: "ATS01",
-    title: "ใบรายงาน Preventive Maintenance (PM) - เครื่อง AUTOMATIC TOPSEAL Line 2",
-    docCode: "F-QMS-011/12",
-    revision: "00",
-    effectiveDate: "16-07-2019",
-    machineName: "เครื่อง AUTOMATIC TOPSEAL",
-    frequency: "รายเดือน",
-    intervalDays: 30,
-    category: "Mechanical",
-    steps: FQMS_SAMPLE_STEPS,
-    spareParts: "จาระบีลูกปืนเกรดอาหาร NSF-H1, ซีลยางกระบอกสูบ, ลวดฮีตเตอร์สำรอง, ซีล Plate, ใบมีดตัดฟิล์ม",
-    ttm: FQMS_SAMPLE_STEPS.reduce((sum, s) => sum + s.stdTime, 0),
-    signTech: "ทีมช่างซ่อมบำรุง",
-    signProd: "ฝ่ายผลิต Line 2",
-    signLeader: "หัวหน้าหน่วย PM",
-    repairPartsNotes: "เตรียมชุดซ่อม Overhaul โมล และเช็คสต็อกฮีตเตอร์สำรอง",
-    targetMonths: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
-  }
-];
+// Master 2026 (2569) Monthly PM Plans (F-QMS-011/02) — 159 active machines, 23 cancelled machines excluded
+export const PRELOADED_PM_PLANS: PMPlan[] = PRELOADED_PM_PLANS_2569;
 
 export const PRELOADED_REPAIRS: RepairLog[] = ALL_INITIAL_REPAIRS;
 
@@ -506,73 +373,7 @@ export const PRELOADED_IMPROVEMENTS: ImprovementProject[] = [
 ];
 
 export const PRELOADED_SCHEDULES: ScheduleItem[] = [
-  {
-    id: "sched-tbm-rim01-q1",
-    type: "PM",
-    technician: "ช่างปุ๊ก",
-    technicians: ["ช่างต้อย", "ช่างคีน"],
-    date: "2026-03-15",
-    machineId: "RIM01",
-    pmPlanId: "plan-pm-rim01",
-    status: "เสร็จสิ้น",
-    duration: 60,
-    actualDuration: 55
-  },
-  {
-    id: "sched-tbm-rim01-q2",
-    type: "PM",
-    technician: "ช่างเหน่ง",
-    technicians: ["ช่างบิ๊ก"],
-    date: "2026-06-12",
-    machineId: "RIM01",
-    pmPlanId: "plan-pm-rim01",
-    status: "กำลังทำ",
-    duration: 60
-  },
-  {
-    id: "sched-tbm-rim02-h1",
-    type: "PM",
-    technician: "ช่างอุ้ย",
-    technicians: ["ช่างโอเว่น"],
-    date: "2026-06-18",
-    machineId: "RIM02",
-    pmPlanId: "plan-pm-rim02",
-    status: "รอดำเนินการ",
-    duration: 90
-  },
-  {
-    id: "sched-tbm-bch01-y",
-    type: "PM",
-    technician: "ช่างปอ",
-    technicians: ["ช่างเซฟ"],
-    date: "2026-12-15",
-    machineId: "BCH01",
-    pmPlanId: "plan-pm-bch01",
-    status: "รอดำเนินการ",
-    duration: 120
-  },
-  {
-    id: "sched-tbm-pmp05-m6",
-    type: "PM",
-    technician: "ช่างแบ้ง",
-    technicians: ["ช่างเฟิส"],
-    date: "2026-06-05",
-    machineId: "PMP-005",
-    pmPlanId: "plan-pm-pmp05",
-    status: "เสร็จสิ้น",
-    duration: 45,
-    actualDuration: 40
-  },
-  {
-    id: "sched-01",
-    type: "PM",
-    technician: "ช่างอุ้ย",
-    date: "2026-06-10",
-    machineId: "RIM01",
-    pmPlanId: "plan-pm-01",
-    status: "รอดำเนินการ",
-    duration: 45
-  },
+  ...PRELOADED_SCHEDULES_2569,
   {
     id: "sched-02",
     type: "Operation",
@@ -584,33 +385,6 @@ export const PRELOADED_SCHEDULES: ScheduleItem[] = [
     isWeeklyRecurring: true,
     recurringDays: [1, 2, 3, 4, 5],
     duration: 480
-  },
-  {
-    id: "sched-03",
-    type: "PM",
-    technician: "ช่างเทค",
-    date: "2026-06-09", // Overdue PM task on 9 Jun if status is 'รอดำเนินการ'
-    machineId: "FFS01",
-    pmPlanId: "plan-pm-03",
-    status: "รอดำเนินการ",
-    duration: 30
-  },
-  {
-    id: "sched-04",
-    type: "PM",
-    technician: "ช่างแทน",
-    technicians: ["ช่างเอ๊ดดี้", "ช่างเต้ย"],
-    date: "2026-06-08",
-    machineId: "VAC01",
-    pmPlanId: "plan-pm-02",
-    status: "เสร็จสิ้น",
-    duration: 60,
-    actualDuration: 85,
-    overtimeReason: "พบชิ้นส่วนซีลยางสึกหรอผิดปกติ และน็อตยึดฝาสุญญากาศเกิดสนิมเกาะ ต้องขัดล้างและปรับแต่งหน้างานเพิ่มเติม",
-    usedParts: [
-      { partId: "SP-002", quantity: 1, pricePerUnit: 450, totalCost: 450 }
-    ],
-    otherCost: 0
   }
 ];
 

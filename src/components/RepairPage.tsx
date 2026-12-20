@@ -454,9 +454,17 @@ export const RepairPage: React.FC = () => {
     setSpareParts(tempSpareParts);
 
     const hasParts = (formUsedParts.length > 0) || formHasPartsReplaced;
+    const linkedWo = workOrders.find(
+      wo =>
+        (formWorkOrderId && (wo.id === formWorkOrderId || wo.workOrderNo === formWorkOrderId)) ||
+        (formWorkOrderNo && (wo.id === formWorkOrderNo || wo.workOrderNo === formWorkOrderNo))
+    );
+    const isFromPmPlan = linkedWo?.sourceType === 'PM';
     const finalStoppageType: StoppageType = isStoppageManual
       ? formStoppageType
-      : detectStoppageType(hasParts, calculatedDuration);
+      : isFromPmPlan
+        ? 'SHUTDOWN'
+        : detectStoppageType(hasParts, calculatedDuration);
 
     if (editingId) {
       const oldRepair = repairs.find(r => r.id === editingId);
@@ -3524,7 +3532,14 @@ export const RepairPage: React.FC = () => {
                     onClick={() => {
                       setIsStoppageManual(false);
                       const hasParts = formUsedParts.length > 0 || formHasPartsReplaced;
-                      const detected = detectStoppageType(hasParts, getLiveMttr());
+                      const linkedWo = workOrders.find(
+                        wo =>
+                          (formWorkOrderId && (wo.id === formWorkOrderId || wo.workOrderNo === formWorkOrderId)) ||
+                          (formWorkOrderNo && (wo.id === formWorkOrderNo || wo.workOrderNo === formWorkOrderNo))
+                      );
+                      const detected: StoppageType = linkedWo?.sourceType === 'PM'
+                        ? 'SHUTDOWN'
+                        : detectStoppageType(hasParts, getLiveMttr());
                       setFormStoppageType(detected);
                     }}
                     className="text-[10px] text-cyan-400 hover:text-cyan-300 flex items-center gap-1 underline self-start sm:self-auto cursor-pointer"

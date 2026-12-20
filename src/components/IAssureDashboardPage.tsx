@@ -29,7 +29,9 @@ import {
   Image as ImageIcon,
   Cpu,
   ShieldCheck,
-  Filter
+  Filter,
+  Video,
+  Maximize2
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import {
@@ -85,6 +87,10 @@ export const IAssureDashboardPage: React.FC = () => {
 
   const [toast, setToast] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [lightboxImage, setLightboxImage] = useState<{ src: string; title: string } | null>(null);
+  const [showVideoModal, setShowVideoModal] = useState<boolean>(false);
+
+  const RIBBON_GUIDE_VIDEO_SRC =
+    '/assets/aistudio/Videojet_6530_machine_ribbon_installation__replacement__and_display___Suitable_for_TTO_machines__02b2d202.mp4';
 
   // Modals
   const [editingItem, setEditingItem] = useState<IAssureItem | null>(null);
@@ -465,6 +471,17 @@ export const IAssureDashboardPage: React.FC = () => {
               <span>เพิ่มเครื่อง Videojet 6530</span>
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={() => {
+              document.getElementById('iassure-video-library')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            }}
+            className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-slate-700 font-bold text-xs transition cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <Video size={14} />
+            <span>วิดีโอการใส่ริบบอน</span>
+          </button>
 
           <button
             type="button"
@@ -994,6 +1011,149 @@ export const IAssureDashboardPage: React.FC = () => {
           </table>
         </div>
       </div>
+
+      {/* Video Library Section (Option B: โซนคลังวิดีโอรวมของหน้า iAssure) */}
+      <section
+        id="iassure-video-library"
+        className="bg-slate-900/90 border border-slate-800 rounded-2xl p-5 sm:p-6 shadow-lg space-y-5"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 border-b border-slate-800 pb-4">
+          <div className="flex items-center gap-3">
+            <div className="p-2.5 rounded-xl bg-cyan-500/15 border border-cyan-500/30 text-cyan-400 shrink-0">
+              <Video size={18} />
+            </div>
+            <div>
+              <h2 className="text-base sm:text-lg font-extrabold text-white tracking-tight">
+                คลังวิดีโอคู่มือ Videojet 6530 (TTO / iAssure)
+              </h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                วิดีโอมาตรฐานประจำหน้างาน · เปิดดูได้ทันทีทุกอุปกรณ์
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setShowVideoModal(true)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-bold transition cursor-pointer whitespace-nowrap shrink-0 self-start sm:self-auto"
+          >
+            <Maximize2 size={14} />
+            <span>ขยายเต็มจอ</span>
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+          {/* Embedded MP4 Video Player */}
+          <div className="lg:col-span-7 flex flex-col">
+            <div className="relative w-full aspect-video rounded-xl overflow-hidden bg-slate-950 border border-slate-800">
+              <video
+                src={RIBBON_GUIDE_VIDEO_SRC}
+                controls
+                playsInline
+                preload="metadata"
+                className="w-full h-full object-contain bg-black"
+              >
+                เบราว์เซอร์ของคุณไม่รองรับการเล่นวิดีโอ HTML5
+              </video>
+            </div>
+          </div>
+
+          {/* Operational Guide & Video Details */}
+          <div className="lg:col-span-5 flex flex-col justify-between space-y-4">
+            <div className="space-y-3">
+              <div className="text-xs text-slate-400 flex flex-wrap items-center gap-2">
+                <span className="text-cyan-400 font-semibold">คู่มือปฏิบัติงาน</span>
+                <span aria-hidden="true">·</span>
+                <span>Videojet 6530</span>
+                <span aria-hidden="true">·</span>
+                <span>เครื่องพิมพ์ระบบ TTO</span>
+              </div>
+
+              <h3 className="text-base font-bold text-white leading-snug">
+                การใส่ริบบอน การเปลี่ยนม้วนริบบอน และการแสดงผลหน้าจอเครื่องพิมพ์ Videojet 6530
+              </h3>
+
+              <p className="text-xs text-slate-300 leading-relaxed">
+                วิดีโอสาธิตขั้นตอนมาตรฐานสำหรับการถอด-ประกอบตลับริบบอน การร้อยแนวฟิล์มริบบอนให้ถูกต้องผ่านลูกกลิ้ง และตรวจสอบสถานะบนหน้าจอควบคุมก่อนเปิดใช้งานระบบตรวจจับ iAssure
+              </p>
+
+              <div className="pt-2 border-t border-slate-800/80 space-y-2.5 text-xs">
+                <div className="flex items-start gap-2.5">
+                  <span className="font-mono text-cyan-400 font-bold tabular-nums shrink-0">01.</span>
+                  <span className="text-slate-300">เปิดฝาครอบและถอดชุดตลับริบบอน (Cassette) ออกจากตัวเครื่องอย่างระมัดระวัง</span>
+                </div>
+                <div className="flex items-start gap-2.5">
+                  <span className="font-mono text-cyan-400 font-bold tabular-nums shrink-0">02.</span>
+                  <span className="text-slate-300">ใส่ม้วนริบบอนใหม่และร้อยผ่านแนวลูกกลิ้งนำทางตามทิศทางมาตรฐานของเครื่อง TTO</span>
+                </div>
+                <div className="flex items-start gap-2.5">
+                  <span className="font-mono text-cyan-400 font-bold tabular-nums shrink-0">03.</span>
+                  <span className="text-slate-300">หมุนปรับความตึงม้วนเก็บริบบอนให้เรียบตึง ไม่ยับ และล็อกตลับกลับเข้าตำแหน่งเดิม</span>
+                </div>
+                <div className="flex items-start gap-2.5">
+                  <span className="font-mono text-cyan-400 font-bold tabular-nums shrink-0">04.</span>
+                  <span className="text-slate-300">ตรวจสอบสถานะพร้อมพิมพ์บนหน้าจอ Display และทดสอบความคมชัดกับกล้อง iAssure</span>
+                </div>
+              </div>
+            </div>
+
+            <div className="pt-3 border-t border-slate-800/80 flex items-center justify-between gap-2 text-[11px] text-slate-400">
+              <span>รองรับเครื่องพิมพ์ TTO รุ่น Videojet 6530</span>
+              <a
+                href={RIBBON_GUIDE_VIDEO_SRC}
+                download="Videojet_6530_Ribbon_Installation.mp4"
+                className="inline-flex items-center gap-1 text-cyan-400 hover:text-cyan-300 font-semibold transition whitespace-nowrap shrink-0"
+              >
+                <Download size={13} />
+                <span>ดาวน์โหลด MP4</span>
+              </a>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Fullscreen Video Theater Modal */}
+      {showVideoModal && (
+        <div
+          className="fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-3 sm:p-6"
+          onClick={() => setShowVideoModal(false)}
+        >
+          <div
+            className="bg-[#0b1222] border border-slate-700 rounded-2xl w-full max-w-5xl overflow-hidden shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-800">
+              <div>
+                <h3 className="text-sm sm:text-base font-extrabold text-white">
+                  การใส่และเปลี่ยนริบบอนเครื่องพิมพ์ Videojet 6530 (TTO)
+                </h3>
+                <p className="text-[11px] text-slate-400">
+                  คู่มือวิดีโอหน้างาน · คลังวิดีโอ iAssure
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowVideoModal(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
+                aria-label="ปิดหน้าต่างวิดีโอ"
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <div className="bg-black aspect-video w-full">
+              <video
+                src={RIBBON_GUIDE_VIDEO_SRC}
+                controls
+                autoPlay
+                playsInline
+                className="w-full h-full object-contain"
+              >
+                เบราว์เซอร์ของคุณไม่รองรับการเล่นวิดีโอ HTML5
+              </video>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Add / Edit Modal */}
       {formState && (
